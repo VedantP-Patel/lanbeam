@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LANBeam — Direct LAN Transfer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <h1>LANBeam</h1>
+        <p class="subtitle">Zero-Install High-Speed Direct LAN &amp; Ethernet Transfer</p>
+      </div>
+      <div class="header-actions">
+        <a href="/download/lanbeam.exe" class="btn btn-secondary" download>Download Portable App (.exe)</a>
+      </div>
+    </header>
+
+    <section class="grid-2">
+      <div class="card">
+        <h2>Drop Files or Folders to Send Here</h2>
+        <div id="dropzone" class="dropzone">
+          <p>Drag &amp; drop files or entire folders here</p>
+          <div class="btn-row">
+            <button id="pickFilesBtn" class="btn btn-primary" type="button">Select Files</button>
+            <button id="pickFolderBtn" class="btn btn-secondary" type="button">Select Folder</button>
+          </div>
+          <input id="fileInput" type="file" multiple hidden />
+          <input id="folderInput" type="file" webkitdirectory multiple hidden />
+        </div>
+        <div id="progressBox" class="progress-box hidden">
+          <div class="progress-meta">
+            <span id="progressLabel">Preparing...</span>
+            <span id="progressSpeed">0.0 MB/s</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Connect from Another Device</h2>
+        <div class="connect-flex">
+          <div id="qrContainer" class="qr-box">Loading QR...</div>
+          <div id="nicList" class="nic-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h2>Discovered LAN Peers</h2>
+          <button id="refreshPeersBtn" class="btn btn-small" type="button">Refresh</button>
+        </div>
+        <div id="peersList" class="list-box">Scanning local network...</div>
+      </div>
+
+      <div class="card">
+        <h2>Quick Text / Clipboard Beam</h2>
+        <div class="snippet-form">
+          <textarea id="snippetInput" rows="2" placeholder="Paste a URL, command, or note to share over LAN..."></textarea>
+          <button id="sendSnippetBtn" class="btn btn-primary" type="button">Share Text</button>
+        </div>
+        <div id="snippetsList" class="list-box"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Received &amp; Shared Files</h2>
+        <div class="btn-row" style="margin-top:0">
+          <button id="openFolderBtn" class="btn btn-small" type="button">Open Folder</button>
+          <button id="refreshFilesBtn" class="btn btn-small" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="filesList" class="list-box">No files yet.</div>
+    </section>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,58 @@
+# LANBeam
+
+**Zero-install, end-to-end encrypted, multi-gigabit direct LAN & Ethernet file transfer.**
+
+LANBeam is a single standalone executable (`lanbeam.exe`) with **zero runtime dependencies** (no Rust, Node, Python, OpenSSL, or VC++ Redistributable required). It works over:
+- **Direct PC-to-PC Ethernet cables** (`169.254.x.x` link-local APIPA — no router or internet needed)
+- **Wi-Fi / Wired LAN**
+- **Any Browser or Phone** via the embedded Web UI & QR code
+
+---
+
+## Quick Start (Fresh PC / Zero Setup)
+
+1. **Double-click `lanbeam-windows-x64.exe`** (or run `lanbeam web`).
+   - It automatically starts the QUIC receiver + embedded Web UI and opens `http://127.0.0.1:8080` in your browser.
+   - Use **Send (QUIC)** on any discovered peer card to push local files/folders at full QUIC speed, **Open Folder** to view received files, or drag-and-drop folders directly in the browser.
+2. **On the other PC / Phone**:
+   - **Option A (Zero Download)**: Open the displayed LAN / `169.254.x.x` URL or scan the QR code to drag-and-drop files & folders directly in the browser.
+   - **Option B (Maximum Speed QUIC)**: Click **"Download Portable App (.exe)"** in the Web UI to pull `lanbeam.exe` directly over the LAN, or copy `lanbeam-windows-x64.exe` via USB.
+
+---
+
+## CLI Usage
+
+```powershell
+# 1. Start Receiver (shows pairing PIN, e.g. 482-915)
+lanbeam receive --out D:\Received
+
+# 2. Send a file or entire folder (auto-discovers Direct Ethernet 169.254.x.x first)
+lanbeam send D:\MyFolder --pin 482-915
+
+# 3. Send to a specific IP with 16 parallel QUIC streams & BBR congestion control
+lanbeam send .\big-archive.iso --to 169.254.10.20 --streams 16 --cc bbr
+
+# 4. Scan local NICs and active peers
+lanbeam peers
+```
+
+You can also **drag and drop any file or folder directly onto `lanbeam.exe`** in Windows Explorer to send it immediately.
+
+---
+
+## Key Features
+
+- **QUIC (`quinn`) Parallel Streams**: Eliminates TCP Head-of-Line blocking (16 streams default); tuned with 8 MiB UDP buffers, 64 MiB flow-control windows, and Windows 1 ms timer resolution (`timeBeginPeriod(1)`).
+- **Dual-Lane Engine**:
+  - **Lane A (`>= 256 KiB`)**: Parallel chunked streams with **single-pass in-memory BLAKE3** (0 extra disk reads, `<50 ms` startup), pooled sender/receiver file handles & chunk buffers, and **zero-loss resumable `.lanbeam.part` + binary `.lanbeam.state`** bitfields.
+  - **Lane B (`< 256 KiB`)**: Packs thousands of small files into compact micro-bundles to eliminate per-file syscall overhead.
+- **Security**: Ephemeral TLS 1.3 certificates pinned by SHA-256 fingerprint + **SPAKE2** mutual PIN authentication.
+- **Windows Hardened**: `+crt-static` standalone binary, `\\?\` long-path support, reserved-name (`CON`, `NUL`, `AUX`) sanitization, Defender rename retry-with-backoff, sleep prevention, and FAT32 4 GiB / disk-space pre-checks.
+
+---
+
+## Documentation
+
+- [Direct PC-to-PC Ethernet Setup Guide](docs/DIRECT_LAN_SETUP.md)
+- [Wire Protocol & Architecture](docs/ARCHITECTURE.md)
+- [Troubleshooting & Error Reference](docs/TROUBLESHOOTING.md)

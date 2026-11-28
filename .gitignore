@@ -1,0 +1,7 @@
+/target/
+/dist/
+/lanbeam-received/
+*.lanbeam.part
+*.lanbeam.state
+.DS_Store
+Thumbs.db

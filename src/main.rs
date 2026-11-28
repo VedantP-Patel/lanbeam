@@ -1,0 +1,393 @@
+mod cli;
+mod crypto;
+mod discovery;
+mod error;
+mod manifest;
+mod transfer;
+mod transport;
+mod web;
+mod win_sys;
+
+use std::io::{self, Write};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use indicatif::{ProgressBar, ProgressStyle};
+use tokio::sync::{RwLock, broadcast};
+
+use crate::cli::{Cli, Commands};
+use crate::crypto::{NodeIdentity, generate_pin};
+use crate::discovery::{PeerRegistry, list_active_ipv4_nics, spawn_discovery};
+use crate::manifest::{ConflictPolicy, build_manifest};
+use crate::transfer::{TransferProgress, receive_connection, send_batch};
+use crate::transport::{CongestionMode, connect_to_peer, start_quic_servers};
+use crate::web::{WebState, bind_web_listener, build_router};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    // Support dragging a file/folder directly onto lanbeam.exe in Windows Explorer
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && !args[1].starts_with('-') {
+        let maybe_path = PathBuf::from(&args[1]);
+        if maybe_path.exists()
+            && !matches!(
+                args[1].as_str(),
+                "send" | "receive" | "web" | "peers" | "help"
+            )
+        {
+            let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+            return run_send(paths, None, 53319, None, 16, false, CongestionMode::Cubic).await;
+        }
+    }
+
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Commands::Send {
+            paths,
+            to,
+            port,
+            pin,
+            streams,
+            no_compress,
+            cc,
+        }) => run_send(paths, to, port, pin, streams, no_compress, cc).await,
+        Some(Commands::Receive {
+            out,
+            port,
+            pin,
+            conflict,
+            cc,
+        }) => run_receive(out, port, pin, conflict.into(), cc).await,
+        Some(Commands::Web {
+            port,
+            quic_port,
+            out,
+            pin,
+            no_open,
+            cc,
+        }) => run_web(port, quic_port, out, pin, !no_open, cc).await,
+        Some(Commands::Peers { timeout_secs }) => run_peers(timeout_secs).await,
+        None => {
+            // Double-click friendly default: start Web UI + QUIC receiver and open browser
+            run_web(8080, 53319, PathBuf::from("./lanbeam-received"), None, true, CongestionMode::Cubic).await
+        }
+    }
+}
+
+async fn run_send(
+    paths: Vec<PathBuf>,
+    to: Option<String>,
+    port: u16,
+    pin: Option<String>,
+    streams: usize,
+    no_compress: bool,
+    cc: CongestionMode,
+) -> anyhow::Result<()> {
+    let manifest = build_manifest(&paths)?;
+    let total_files = manifest.large_files.len() + manifest.small_files.len();
+    println!(
+        "Prepared {} file(s) ({:.2} MB). Scanning LAN for peers...",
+        total_files,
+        manifest.total_bytes as f64 / (1024.0 * 1024.0)
+    );
+    if manifest.skipped_symlinks > 0 {
+        println!("Note: skipped {} symlink(s) for safety.", manifest.skipped_symlinks);
+    }
+
+    let identity = NodeIdentity::generate()?;
+    let peer_id = identity.fingerprint_hex()[..12].to_string();
+    let registry = PeerRegistry::new();
+    spawn_discovery(peer_id, 0, 0, identity.fingerprint_hex(), registry.clone());
+
+    let local_nics = list_active_ipv4_nics();
+    let (target_ip, target_port, local_bind, expected_fp) = if let Some(ref target) = to {
+        if let Ok(ip) = target.parse::<Ipv4Addr>() {
+            (ip, port, None, None)
+        } else {
+            let peer = wait_for_peer(&registry, target, Duration::from_secs(6)).await?;
+            let (ip, lbind) = peer
+                .best_route(&local_nics)
+                .ok_or_else(|| anyhow::anyhow!("No reachable IP for peer {}", peer.hostname))?;
+            (ip, peer.quic_port, lbind, peer.fingerprint_bytes())
+        }
+    } else {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let peers = registry.list_active().await;
+        if peers.is_empty() {
+            anyhow::bail!(
+                "No LANBeam peers discovered. Run `lanbeam receive` on the target PC or pass `--to <IP>`."
+            );
+        }
+        let chosen = if peers.len() == 1 {
+            peers.into_iter().next().unwrap()
+        } else {
+            println!("Discovered peers:");
+            for (idx, p) in peers.iter().enumerate() {
+                let tag = if p.has_direct_ethernet { "Direct Ethernet" } else { "LAN" };
+                println!("  [{}] {} ({tag})", idx + 1, p.hostname);
+            }
+            print!("Select peer [1-{}]: ", peers.len());
+            io::stdout().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            let idx: usize = line.trim().parse::<usize>().unwrap_or(1).saturating_sub(1);
+            peers.into_iter().nth(idx).ok_or_else(|| anyhow::anyhow!("Invalid selection"))?
+        };
+        let (ip, lbind) = chosen
+            .best_route(&local_nics)
+            .ok_or_else(|| anyhow::anyhow!("No reachable IP for peer"))?;
+        (ip, chosen.quic_port, lbind, chosen.fingerprint_bytes())
+    };
+
+    let pin_str = match pin {
+        Some(p) => p,
+        None => {
+            print!("Enter pairing PIN shown on receiver: ");
+            io::stdout().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            line.trim().to_string()
+        }
+    };
+
+    println!("Connecting to {target_ip}:{target_port} via QUIC...");
+    let (ep, conn) = connect_to_peer(target_ip, target_port, local_bind, expected_fp, cc).await?;
+
+    let (ptx, mut prx) = broadcast::channel::<TransferProgress>(128);
+    let pb = ProgressBar::new(manifest.total_bytes);
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template("[{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})")
+            .unwrap()
+            .progress_chars("=>-"),
+    );
+
+    let pb_clone = pb.clone();
+    let prog_task = tokio::spawn(async move {
+        while let Ok(p) = prx.recv().await {
+            pb_clone.set_position(p.bytes_done);
+            if p.finished {
+                break;
+            }
+        }
+    });
+
+    send_batch(&conn, &manifest, &pin_str, streams, !no_compress, Some(ptx)).await?;
+    ep.wait_idle().await;
+    let _ = prog_task.await;
+    pb.finish_with_message("Transfer complete!");
+    Ok(())
+}
+
+async fn run_receive(
+    out: PathBuf,
+    port: u16,
+    pin: Option<String>,
+    conflict: ConflictPolicy,
+    cc: CongestionMode,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&out)?;
+    let identity = NodeIdentity::generate()?;
+    let peer_id = identity.fingerprint_hex()[..12].to_string();
+    let (quic_port, mut conn_rx) = start_quic_servers(&identity, port, cc)?;
+    let pin_str = pin.unwrap_or_else(generate_pin);
+
+    let registry = PeerRegistry::new();
+    spawn_discovery(
+        peer_id,
+        quic_port,
+        0,
+        identity.fingerprint_hex(),
+        registry,
+    );
+
+    println!("LANBeam Receiver ready on QUIC port {quic_port}");
+    println!("Pairing PIN: {pin_str}");
+    println!("Saving to:   {}", out.display());
+    print_local_nics(None);
+    println!("Waiting for incoming transfer (Ctrl+C to stop)...");
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nShutting down cleanly.");
+                break;
+            }
+            Some(conn) = conn_rx.recv() => {
+                let remote = conn.remote_address();
+                println!("\nIncoming connection from {remote}...");
+                let (ptx, mut prx) = broadcast::channel::<TransferProgress>(128);
+                let prog_task = tokio::spawn(async move {
+                    let mut pb: Option<ProgressBar> = None;
+                    while let Ok(p) = prx.recv().await {
+                        let bar = pb.get_or_insert_with(|| {
+                            let b = ProgressBar::new(p.total_bytes);
+                            b.set_style(
+                                ProgressStyle::default_bar()
+                                    .template("[{elapsed_precise}] [{bar:40.green/black}] {bytes}/{total_bytes} ({bytes_per_sec})")
+                                    .unwrap()
+                                    .progress_chars("=>-"),
+                            );
+                            b
+                        });
+                        bar.set_position(p.bytes_done);
+                        if p.finished {
+                            bar.finish_with_message("Received!");
+                            break;
+                        }
+                    }
+                });
+                match receive_connection(conn, &out, &pin_str, conflict, Some(ptx)).await {
+                    Ok(m) => {
+                        let _ = prog_task.await;
+                        println!("Completed {} file(s) into {}", m.large_files.len() + m.small_files.len(), out.display());
+                    }
+                    Err(e) => {
+                        let _ = prog_task.await;
+                        eprintln!("Transfer failed: {e}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_web(
+    preferred_web_port: u16,
+    preferred_quic_port: u16,
+    out: PathBuf,
+    pin: Option<String>,
+    open_browser: bool,
+    cc: CongestionMode,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&out)?;
+    let identity = NodeIdentity::generate()?;
+    let peer_id = identity.fingerprint_hex()[..12].to_string();
+    let (quic_port, mut conn_rx) = start_quic_servers(&identity, preferred_quic_port, cc)?;
+    let (listener, web_port) = bind_web_listener(preferred_web_port).await?;
+    let pin_str = pin.unwrap_or_else(generate_pin);
+
+    let registry = PeerRegistry::new();
+    spawn_discovery(
+        peer_id,
+        quic_port,
+        web_port,
+        identity.fingerprint_hex(),
+        registry.clone(),
+    );
+
+    let (progress_tx, _) = broadcast::channel::<TransferProgress>(128);
+    let state = WebState {
+        out_dir: out.clone(),
+        web_port,
+        quic_port,
+        registry,
+        progress_tx: progress_tx.clone(),
+        snippets: Arc::new(RwLock::new(Vec::new())),
+    };
+
+    println!("==========================================");
+    println!("  LANBeam Ready (Zero-Install Web + QUIC)");
+    println!("==========================================");
+    println!("  Web UI:      http://127.0.0.1:{web_port}");
+    println!("  QUIC Port:   {quic_port}");
+    println!("  Pairing PIN: {pin_str}");
+    println!("  Output Dir:  {}", out.display());
+    print_local_nics(Some(web_port));
+    println!("  Press Ctrl+C to stop.");
+
+    if open_browser {
+        let url = format!("http://127.0.0.1:{web_port}");
+        let _ = open::that(url);
+    }
+
+    let out_clone = out.clone();
+    let pin_clone = pin_str.clone();
+    tokio::spawn(async move {
+        while let Some(conn) = conn_rx.recv().await {
+            let o = out_clone.clone();
+            let p = pin_clone.clone();
+            let ptx = progress_tx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = receive_connection(conn, &o, &p, ConflictPolicy::Rename, Some(ptx)).await {
+                    eprintln!("QUIC receive error: {e}");
+                }
+            });
+        }
+    });
+
+    let app = build_router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+async fn run_peers(timeout_secs: u64) -> anyhow::Result<()> {
+    let identity = NodeIdentity::generate()?;
+    let peer_id = identity.fingerprint_hex()[..12].to_string();
+    let registry = PeerRegistry::new();
+    spawn_discovery(peer_id, 0, 0, identity.fingerprint_hex(), registry.clone());
+
+    println!("Local Network Interfaces:");
+    print_local_nics(None);
+    println!("\nScanning for LANBeam peers ({timeout_secs}s)...");
+    tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+
+    let peers = registry.list_active().await;
+    if peers.is_empty() {
+        println!("No peers discovered.");
+    } else {
+        for p in peers {
+            let tag = if p.has_direct_ethernet { "Direct Ethernet (169.254.x.x)" } else { "LAN" };
+            println!(
+                "  - {} [{}] | IPs: {:?} | Direct: {:?} | QUIC: {} | Web: {}",
+                p.hostname, tag, p.ips, p.link_local_ips, p.quic_port, p.web_port
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn wait_for_peer(
+    registry: &PeerRegistry,
+    query: &str,
+    timeout: Duration,
+) -> anyhow::Result<crate::discovery::DiscoveredPeer> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(p) = registry.find_by_query(query).await {
+            return Ok(p);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("Timed out waiting for peer '{query}'");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+fn print_local_nics(web_port: Option<u16>) {
+    let nics = list_active_ipv4_nics();
+    if nics.is_empty() {
+        println!("  (No active non-loopback IPv4 interfaces detected)");
+        return;
+    }
+    for nic in nics {
+        let kind = if nic.is_link_local { "Direct Ethernet 169.254" } else { "LAN" };
+        if let Some(wp) = web_port {
+            println!("  [{kind}] {}: http://{}:{wp}", nic.name, nic.ip);
+        } else {
+            println!("  [{kind}] {}: {}", nic.name, nic.ip);
+        }
+    }
+}

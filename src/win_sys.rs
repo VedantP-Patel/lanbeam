@@ -1,0 +1,188 @@
+use std::path::{Path, PathBuf};
+
+/// Converts a path into a Windows `\\?\` extended-length path when needed to bypass `MAX_PATH` (260).
+pub fn to_extended_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let s = abs.to_string_lossy();
+        if s.starts_with(r"\\?\") {
+            abs
+        } else if let Some(rest) = s.strip_prefix(r"\\") {
+            PathBuf::from(format!(r"\\?\UNC\{rest}"))
+        } else {
+            PathBuf::from(format!(r"\\?\{s}"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// RAII guard that requests 1 ms OS timer resolution (for smooth QUIC pacing) and prevents
+/// Windows idle sleep while an active file transfer is running.
+pub struct TransferPowerAndTimerGuard {
+    _private: (),
+}
+
+impl TransferPowerAndTimerGuard {
+    pub fn acquire() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            timeBeginPeriod(1);
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        Self { _private: () }
+    }
+}
+
+impl Drop for TransferPowerAndTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+            timeEndPeriod(1);
+        }
+    }
+}
+
+#[cfg(windows)]
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+#[cfg(windows)]
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadExecutionState(esFlags: u32) -> u32;
+}
+
+/// Retries a final file rename with exponential backoff to handle transient Windows Defender
+/// or Explorer file locks (`ERROR_SHARING_VIOLATION` / `os error 32`).
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from_ext = to_extended_path(from);
+    let to_ext = to_extended_path(to);
+    let delays_ms = [20, 50, 100, 200, 500];
+    let mut last_err = None;
+    for (idx, delay) in std::iter::once(&0).chain(delays_ms.iter()).enumerate() {
+        if idx > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(*delay));
+        }
+        match std::fs::rename(&from_ext, &to_ext) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // Retry on sharing violation (32) or access denied (5) transient AV locks
+                if matches!(e.raw_os_error(), Some(32) | Some(5)) {
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed after retries")))
+}
+
+/// Opens a source file with `FILE_FLAG_SEQUENTIAL_SCAN` on Windows for OS prefetching.
+pub fn open_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let ext = to_extended_path(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(ext)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(ext)
+    }
+}
+
+/// Checks if a destination filesystem is FAT32 (4 GiB - 1 byte max file size).
+/// Returns an error early if `size > 4_294_967_295` on a FAT32 volume.
+pub fn check_disk_limits(dest_dir: &Path, total_needed: u64, max_single_file: u64) -> crate::error::Result<()> {
+    std::fs::create_dir_all(to_extended_path(dest_dir))?;
+    let available = fs2::available_space(dest_dir)?;
+    if available < total_needed {
+        return Err(crate::error::LanBeamError::InsufficientSpace {
+            needed: total_needed,
+            available,
+        });
+    }
+    #[cfg(windows)]
+    if max_single_file > 4_294_967_295 && is_fat32(dest_dir) {
+        return Err(crate::error::LanBeamError::Fat32LimitExceeded {
+            path: dest_dir.display().to_string(),
+            size: max_single_file,
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = max_single_file;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_fat32(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeInformationW(
+            lpRootPathName: *const u16,
+            lpVolumeNameBuffer: *mut u16,
+            nVolumeNameSize: u32,
+            lpVolumeSerialNumber: *mut u32,
+            lpMaximumComponentLength: *mut u32,
+            lpFileSystemFlags: *mut u32,
+            lpFileSystemNameBuffer: *mut u16,
+            nFileSystemNameSize: u32,
+        ) -> i32;
+    }
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let root = if trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':' {
+        format!("{}\\", &trimmed[..2])
+    } else {
+        return false;
+    };
+    let wide_root: Vec<u16> = std::ffi::OsStr::new(&root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut fs_name = [0u16; 32];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide_root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+    let name = String::from_utf16_lossy(&fs_name[..len]);
+    name.eq_ignore_ascii_case("FAT32")
+}

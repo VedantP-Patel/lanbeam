@@ -1,0 +1,1303 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use quinn::{Connection, RecvStream, SendStream};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, Semaphore, broadcast};
+use tokio::task::JoinSet;
+
+use crate::crypto::{PakeReceiver, PakeSender};
+use crate::error::{LanBeamError, Result};
+use crate::manifest::{
+    ConflictPolicy, FileMeta, MICRO_BUNDLE_TARGET_BYTES, TransferManifest, adaptive_lz4_compress,
+    sanitize_rel_path,
+};
+use crate::win_sys::{
+    TransferPowerAndTimerGuard, check_disk_limits, open_sequential_read, rename_with_retry,
+    to_extended_path,
+};
+
+const LANE_LARGE_CHUNK: u8 = 1;
+const LANE_MICRO_BUNDLE: u8 = 2;
+const STATE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+const STATE_FLUSH_CHUNKS: u32 = 32;
+
+/// Live progress update emitted for CLI bars and Web UI WebSockets.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferProgress {
+    pub direction: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub speed_mbps: f64,
+    pub current_file: String,
+    pub finished: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ReceiverAcceptance {
+    accepted: bool,
+    /// Map of `file_id -> set of already-verified chunk indices` on disk.
+    completed_chunks: HashMap<u32, HashSet<u32>>,
+    /// Files skipped due to `ConflictPolicy::Skip`.
+    skip_files: HashSet<u32>,
+    /// Resolved final relative paths.
+    resolved_paths: HashMap<u32, String>,
+}
+
+/// Compact binary bitfield for `.lanbeam.state` (8x-64x smaller than JSON `HashSet<u32>`).
+#[derive(Debug, Serialize, Deserialize)]
+struct ResumeBitfield {
+    file_size: u64,
+    chunk_size: u32,
+    total_chunks: u32,
+    bits: Vec<u8>,
+}
+
+impl ResumeBitfield {
+    fn new(file_size: u64, chunk_size: u32, total_chunks: u32) -> Self {
+        let byte_len = (total_chunks as usize).div_ceil(8);
+        Self {
+            file_size,
+            chunk_size,
+            total_chunks,
+            bits: vec![0u8; byte_len],
+        }
+    }
+
+    fn mark(&mut self, idx: u32) {
+        let byte_i = (idx / 8) as usize;
+        let bit_i = idx % 8;
+        if let Some(b) = self.bits.get_mut(byte_i) {
+            *b |= 1 << bit_i;
+        }
+    }
+
+    fn contains(&self, idx: u32) -> bool {
+        let byte_i = (idx / 8) as usize;
+        let bit_i = idx % 8;
+        self.bits
+            .get(byte_i)
+            .is_some_and(|&b| (b & (1 << bit_i)) != 0)
+    }
+
+    fn to_hash_set(&self) -> HashSet<u32> {
+        let mut set = HashSet::new();
+        for idx in 0..self.total_chunks {
+            if self.contains(idx) {
+                set.insert(idx);
+            }
+        }
+        set
+    }
+}
+
+/// Pool of independent `File` handles for a single `.lanbeam.part` file.
+/// Avoids per-chunk `CreateFileW`/`CloseHandle` syscalls while keeping zero shared-cursor races.
+struct FileHandlePool {
+    path: PathBuf,
+    handles: std::sync::Mutex<Vec<File>>,
+}
+
+impl FileHandlePool {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            handles: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn acquire(&self) -> std::io::Result<File> {
+        if let Some(f) = self.handles.lock().unwrap().pop() {
+            return Ok(f);
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(to_extended_path(&self.path))
+    }
+
+    fn release(&self, f: File) {
+        let mut guard = self.handles.lock().unwrap();
+        if guard.len() < 16 {
+            guard.push(f);
+        }
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        let file = self.acquire()?;
+        let res = write_handle_at_offset(&file, offset, data);
+        if res.is_ok() {
+            self.release(file);
+        }
+        res
+    }
+}
+
+/// Reusable buffer pool to eliminate `VirtualAlloc`/`VirtualFree` churn on 2–4 MiB chunks.
+struct BufferPool {
+    buffers: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufferPool {
+    fn new() -> Self {
+        Self {
+            buffers: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn acquire(&self, len: usize) -> Vec<u8> {
+        if let Some(mut buf) = self.buffers.lock().unwrap().pop() {
+            buf.resize(len, 0);
+            return buf;
+        }
+        vec![0u8; len]
+    }
+
+    fn release(&self, buf: Vec<u8>) {
+        let mut guard = self.buffers.lock().unwrap();
+        if guard.len() < 16 {
+            guard.push(buf);
+        }
+    }
+}
+
+/// Pool of sequential-read `File` handles per source file on the sender.
+/// Avoids per-chunk `CreateFileW`/`CloseHandle` syscalls while remaining thread-safe.
+struct ReadHandlePool {
+    path: PathBuf,
+    handles: std::sync::Mutex<Vec<File>>,
+}
+
+impl ReadHandlePool {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            handles: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let mut file = match self.handles.lock().unwrap().pop() {
+            Some(f) => f,
+            None => open_sequential_read(&self.path)?,
+        };
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)?;
+        let mut guard = self.handles.lock().unwrap();
+        if guard.len() < 16 {
+            guard.push(file);
+        }
+        Ok(())
+    }
+}
+
+async fn write_framed<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<()> {
+    let bytes = bincode::serialize(msg)
+        .map_err(|e| LanBeamError::Protocol(format!("serialize failed: {e}")))?;
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| LanBeamError::Protocol("framed message too large".into()))?;
+    send.write_all(&len.to_be_bytes())
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+    send.write_all(&bytes)
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+    Ok(())
+}
+
+async fn read_framed<T: for<'de> Deserialize<'de>>(
+    recv: &mut RecvStream,
+    max_bytes: usize,
+) -> Result<T> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max_bytes {
+        return Err(LanBeamError::Protocol(format!(
+            "framed message {len} exceeds limit {max_bytes}"
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+    bincode::deserialize(&buf)
+        .map_err(|e| LanBeamError::Protocol(format!("deserialize failed: {e}")))
+}
+
+/// Platform-safe offset write on an independent `File` handle.
+fn write_handle_at_offset(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut written = 0;
+        while written < data.len() {
+            let n = file.seek_write(&data[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "seek_write returned 0",
+                ));
+            }
+            written += n;
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let mut written = 0;
+        while written < data.len() {
+            let n = file.write_at(&data[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write_at returned 0",
+                ));
+            }
+            written += n;
+        }
+        Ok(())
+    }
+}
+
+/// Sends a prepared `TransferManifest` over an established QUIC `Connection` using SPAKE2 + Dual-Lane streams.
+pub async fn send_batch(
+    conn: &Connection,
+    manifest: &TransferManifest,
+    pin: &str,
+    streams: usize,
+    compress: bool,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+) -> Result<()> {
+    let _guard = TransferPowerAndTimerGuard::acquire();
+    let start_time = Instant::now();
+
+    // 1. Control stream: SPAKE2 mutual authentication + Manifest exchange
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| LanBeamError::Protocol(format!("open control stream: {e}")))?;
+
+    let pake = PakeSender::start(pin);
+    write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
+    let peer_pake_msg: Vec<u8> = read_framed(&mut ctrl_recv, 4096).await?;
+    let confirm_tag = pake.finish(&peer_pake_msg)?;
+    write_framed(&mut ctrl_send, &confirm_tag).await?;
+    write_framed(&mut ctrl_send, manifest).await?;
+
+    let acceptance: ReceiverAcceptance = read_framed(&mut ctrl_recv, 16 * 1024 * 1024).await?;
+    if !acceptance.accepted {
+        return Err(LanBeamError::Rejected);
+    }
+
+    let bytes_done = Arc::new(AtomicU64::new(0));
+    let total_bytes = manifest.total_bytes.max(1);
+    let sem = Arc::new(Semaphore::new(streams.max(1)));
+    let buf_pool = Arc::new(BufferPool::new());
+    let mut join_set: JoinSet<Result<()>> = JoinSet::new();
+
+    // 2. Lane A: Large files (>= 256 KiB) via parallel chunked streams
+    for file in &manifest.large_files {
+        if acceptance.skip_files.contains(&file.id) || file.size == 0 {
+            bytes_done.fetch_add(file.size, Ordering::Relaxed);
+            continue;
+        }
+        let done_chunks = acceptance
+            .completed_chunks
+            .get(&file.id)
+            .cloned()
+            .unwrap_or_default();
+        let total_chunks = file.total_chunks();
+        let read_pool = Arc::new(ReadHandlePool::new(file.source_path.clone()));
+
+        for chunk_idx in 0..total_chunks {
+            if done_chunks.contains(&chunk_idx) {
+                let offset = chunk_idx as u64 * file.chunk_size as u64;
+                let len = (file.size - offset).min(file.chunk_size as u64);
+                bytes_done.fetch_add(len, Ordering::Relaxed);
+                continue;
+            }
+            // Drain any finished tasks to keep memory O(streams) and fail fast
+            while let Some(res) = join_set.try_join_next() {
+                res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+            }
+
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+            let conn_c = conn.clone();
+            let file_c = file.clone();
+            let bytes_c = bytes_done.clone();
+            let ptx_c = progress_tx.clone();
+            let pool_c = buf_pool.clone();
+            let rpool_c = read_pool.clone();
+
+            join_set.spawn(async move {
+                let _p = permit;
+                let offset = chunk_idx as u64 * file_c.chunk_size as u64;
+                let raw_len = (file_c.size - offset).min(file_c.chunk_size as u64) as usize;
+                let mut raw = pool_c.acquire(raw_len);
+                let raw_read = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                    rpool_c.read_at(offset, &mut raw)?;
+                    Ok(raw)
+                })
+                .await
+                .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+
+                // Single-pass in-memory BLAKE3 (0 extra disk reads!)
+                let chunk_hash = *blake3::hash(&raw_read).as_bytes();
+                let maybe_comp = if compress && file_c.try_compress {
+                    adaptive_lz4_compress(&raw_read)
+                } else {
+                    None
+                };
+
+                let (mut send, mut recv) = conn_c
+                    .open_bi()
+                    .await
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+                let (compressed_flag, payload_slice): (u8, &[u8]) = match &maybe_comp {
+                    Some(c) => (1u8, c.as_slice()),
+                    None => (0u8, raw_read.as_slice()),
+                };
+
+                let mut header = [0u8; 46];
+                header[0] = LANE_LARGE_CHUNK;
+                header[1..5].copy_from_slice(&file_c.id.to_be_bytes());
+                header[5..9].copy_from_slice(&chunk_idx.to_be_bytes());
+                header[9] = compressed_flag;
+                header[10..42].copy_from_slice(&chunk_hash);
+                header[42..46].copy_from_slice(&(payload_slice.len() as u32).to_be_bytes());
+
+                send.write_all(&header)
+                    .await
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                send.write_all(payload_slice)
+                    .await
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                send.finish()
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                pool_c.release(raw_read);
+
+                let mut ack = [0u8; 1];
+                recv.read_exact(&mut ack)
+                    .await
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                if ack[0] != 1 {
+                    return Err(LanBeamError::Protocol(format!(
+                        "receiver rejected chunk {chunk_idx} of {}",
+                        file_c.rel_path
+                    )));
+                }
+
+                let done = bytes_c.fetch_add(raw_len as u64, Ordering::Relaxed) + raw_len as u64;
+                emit_progress(
+                    &ptx_c,
+                    "send",
+                    done,
+                    total_bytes,
+                    start_time,
+                    &file_c.rel_path,
+                    false,
+                    None,
+                );
+                Ok(())
+            });
+        }
+    }
+
+    // 3. Lane B: Small files (< 256 KiB) packed into Micro-Bundles
+    let mut bundle_files: Vec<FileMeta> = Vec::new();
+    let mut bundle_bytes: u64 = 0;
+    for file in &manifest.small_files {
+        if acceptance.skip_files.contains(&file.id) {
+            bytes_done.fetch_add(file.size, Ordering::Relaxed);
+            continue;
+        }
+        bundle_bytes += file.size;
+        bundle_files.push(file.clone());
+        if bundle_bytes >= MICRO_BUNDLE_TARGET_BYTES {
+            let batch = std::mem::take(&mut bundle_files);
+            bundle_bytes = 0;
+            spawn_bundle_send(
+                conn.clone(),
+                sem.clone(),
+                batch,
+                compress,
+                bytes_done.clone(),
+                total_bytes,
+                start_time,
+                progress_tx.clone(),
+                &mut join_set,
+            )
+            .await?;
+        }
+    }
+    if !bundle_files.is_empty() {
+        spawn_bundle_send(
+            conn.clone(),
+            sem.clone(),
+            bundle_files,
+            compress,
+            bytes_done.clone(),
+            total_bytes,
+            start_time,
+            progress_tx.clone(),
+            &mut join_set,
+        )
+        .await?;
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+    }
+
+    // Signal completion on control stream (keep ctrl_send open until receiver's final ACK arrives)
+    write_framed(&mut ctrl_send, &true).await?;
+    let _: bool = read_framed(&mut ctrl_recv, 64).await?;
+
+    emit_progress(
+        &progress_tx,
+        "send",
+        manifest.total_bytes,
+        manifest.total_bytes,
+        start_time,
+        "Complete",
+        true,
+        None,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_bundle_send(
+    conn: Connection,
+    sem: Arc<Semaphore>,
+    batch: Vec<FileMeta>,
+    compress: bool,
+    bytes_done: Arc<AtomicU64>,
+    total_bytes: u64,
+    start_time: Instant,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+    join_set: &mut JoinSet<Result<()>>,
+) -> Result<()> {
+    let permit = sem
+        .acquire_owned()
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+    join_set.spawn(async move {
+        let _p = permit;
+        let label = format!("{} small files", batch.len());
+        let (raw_bundle, raw_sum) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u64)> {
+            let mut out = Vec::new();
+            let mut sum = 0u64;
+            for f in &batch {
+                let data = std::fs::read(to_extended_path(&f.source_path))?;
+                sum += data.len() as u64;
+                out.extend_from_slice(&f.id.to_be_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(&data);
+            }
+            Ok((out, sum))
+        })
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+
+        let bundle_hash = *blake3::hash(&raw_bundle).as_bytes();
+        let (compressed, payload) = if compress {
+            if let Some(comp) = adaptive_lz4_compress(&raw_bundle) {
+                (1u8, comp)
+            } else {
+                (0u8, raw_bundle)
+            }
+        } else {
+            (0u8, raw_bundle)
+        };
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+        let mut header = [0u8; 38];
+        header[0] = LANE_MICRO_BUNDLE;
+        header[1] = compressed;
+        header[2..34].copy_from_slice(&bundle_hash);
+        header[34..38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+
+        send.write_all(&header)
+            .await
+            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        send.write_all(&payload)
+            .await
+            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        send.finish()
+            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+        let mut ack = [0u8; 1];
+        recv.read_exact(&mut ack)
+            .await
+            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        if ack[0] != 1 {
+            return Err(LanBeamError::Protocol("receiver rejected micro-bundle".into()));
+        }
+
+        let done = bytes_done.fetch_add(raw_sum, Ordering::Relaxed) + raw_sum;
+        emit_progress(
+            &progress_tx,
+            "send",
+            done,
+            total_bytes,
+            start_time,
+            &label,
+            false,
+            None,
+        );
+        Ok(())
+    });
+    Ok(())
+}
+
+struct FileStateTracker {
+    bitfield: ResumeBitfield,
+    pending_since_flush: u32,
+    last_flush: Instant,
+}
+
+struct ReceiveFileCtx {
+    meta: FileMeta,
+    final_path: PathBuf,
+    part_path: PathBuf,
+    state_path: PathBuf,
+    pool: Option<Arc<FileHandlePool>>,
+    tracker: Option<Mutex<FileStateTracker>>,
+}
+
+impl Drop for ReceiveFileCtx {
+    fn drop(&mut self) {
+        // Zero-loss resume: flush any pending bitfield updates if .part still exists on early abort
+        if self.part_path.exists()
+            && let Some(tracker) = &self.tracker
+            && let Ok(tr) = tracker.try_lock()
+            && tr.pending_since_flush > 0
+            && let Ok(encoded) = bincode::serialize(&tr.bitfield)
+        {
+            let _ = std::fs::write(&self.state_path, encoded);
+        }
+    }
+}
+
+/// Receives a transfer batch over an incoming QUIC `Connection`.
+pub async fn receive_connection(
+    conn: Connection,
+    out_dir: &Path,
+    pin: &str,
+    conflict_policy: ConflictPolicy,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+) -> Result<TransferManifest> {
+    let _guard = TransferPowerAndTimerGuard::acquire();
+    let start_time = Instant::now();
+
+    // 1. Control stream: SPAKE2 + Manifest
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| LanBeamError::Protocol(format!("accept control stream: {e}")))?;
+
+    let peer_pake_msg: Vec<u8> = read_framed(&mut ctrl_recv, 4096).await?;
+    let pake = PakeReceiver::start(pin);
+    write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
+    let peer_tag: [u8; 32] = read_framed(&mut ctrl_recv, 64).await?;
+    pake.finish_and_verify(&peer_pake_msg, &peer_tag)?;
+
+    let manifest: TransferManifest = read_framed(&mut ctrl_recv, 32 * 1024 * 1024).await?;
+
+    check_disk_limits(out_dir, manifest.total_bytes, manifest.max_single_file)?;
+
+    let mut completed_chunks: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut skip_files: HashSet<u32> = HashSet::new();
+    let mut resolved_paths: HashMap<u32, String> = HashMap::new();
+    let mut file_map: HashMap<u32, Arc<ReceiveFileCtx>> = HashMap::new();
+
+    for f in manifest.large_files.iter().chain(manifest.small_files.iter()) {
+        let safe_rel = sanitize_rel_path(&f.rel_path)?;
+        let final_path =
+            resolve_conflict_path(&out_dir.join(&safe_rel), conflict_policy, &mut skip_files, f.id)?;
+        resolved_paths.insert(f.id, final_path.to_string_lossy().to_string());
+
+        if skip_files.contains(&f.id) {
+            continue;
+        }
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(to_extended_path(parent))?;
+        }
+        if f.size == 0 {
+            File::create(to_extended_path(&final_path))?;
+            apply_mtime(&final_path, f.mtime_secs);
+            continue;
+        }
+
+        let part_path = PathBuf::from(format!("{}.lanbeam.part", final_path.display()));
+        let state_path = PathBuf::from(format!("{}.lanbeam.state", final_path.display()));
+
+        let (pool, tracker) = if f.size >= crate::manifest::SMALL_FILE_THRESHOLD {
+            let total_chunks = f.total_chunks();
+            let mut bf = ResumeBitfield::new(f.size, f.chunk_size, total_chunks);
+            if part_path.exists()
+                && state_path.exists()
+                && let Ok(raw_state) = std::fs::read(&state_path)
+                && let Ok(loaded) = bincode::deserialize::<ResumeBitfield>(&raw_state)
+                && loaded.file_size == f.size
+                && loaded.chunk_size == f.chunk_size
+            {
+                bf = loaded;
+            }
+            if !part_path.exists()
+                || std::fs::metadata(to_extended_path(&part_path))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+                    != f.size
+            {
+                let part_file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(to_extended_path(&part_path))?;
+                part_file.set_len(f.size)?;
+                bf = ResumeBitfield::new(f.size, f.chunk_size, total_chunks);
+            }
+            completed_chunks.insert(f.id, bf.to_hash_set());
+            (
+                Some(Arc::new(FileHandlePool::new(part_path.clone()))),
+                Some(Mutex::new(FileStateTracker {
+                    bitfield: bf,
+                    pending_since_flush: 0,
+                    last_flush: Instant::now(),
+                })),
+            )
+        } else {
+            (None, None)
+        };
+
+        file_map.insert(
+            f.id,
+            Arc::new(ReceiveFileCtx {
+                meta: f.clone(),
+                final_path,
+                part_path,
+                state_path,
+                pool,
+                tracker,
+            }),
+        );
+    }
+
+    let acceptance = ReceiverAcceptance {
+        accepted: true,
+        completed_chunks,
+        skip_files,
+        resolved_paths,
+    };
+    write_framed(&mut ctrl_send, &acceptance).await?;
+
+    let file_map = Arc::new(file_map);
+    let rx_buf_pool = Arc::new(BufferPool::new());
+    let bytes_done = Arc::new(AtomicU64::new(0));
+    let total_bytes = manifest.total_bytes.max(1);
+    let mut workers: JoinSet<Result<()>> = JoinSet::new();
+
+    // 2. Accept parallel data streams and fail fast on worker errors
+    loop {
+        while let Some(res) = workers.try_join_next() {
+            res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+        }
+        tokio::select! {
+            done_msg = read_framed::<bool>(&mut ctrl_recv, 64) => {
+                let _ = done_msg?;
+                break;
+            }
+            incoming = conn.accept_bi() => {
+                let (mut send, mut recv) = incoming.map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                let fmap = file_map.clone();
+                let bdone = bytes_done.clone();
+                let ptx = progress_tx.clone();
+                let rpool = rx_buf_pool.clone();
+
+                workers.spawn(async move {
+                    let mut lane_buf = [0u8; 1];
+                    recv.read_exact(&mut lane_buf)
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+                    match lane_buf[0] {
+                        LANE_LARGE_CHUNK => {
+                            let mut hdr = [0u8; 45];
+                            recv.read_exact(&mut hdr)
+                                .await
+                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                            let file_id = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+                            let chunk_idx = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+                            let compressed = hdr[8] == 1;
+                            let expected_hash: [u8; 32] = hdr[9..41].try_into().unwrap();
+                            let payload_len = u32::from_be_bytes(hdr[41..45].try_into().unwrap()) as usize;
+
+                            let mut payload = rpool.acquire(payload_len);
+                            recv.read_exact(&mut payload)
+                                .await
+                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+                            let raw = if compressed {
+                                let dec = lz4_flex::decompress_size_prepended(&payload)
+                                    .map_err(|e| LanBeamError::Protocol(format!("lz4 decompress: {e}")))?;
+                                rpool.release(payload);
+                                dec
+                            } else {
+                                payload
+                            };
+
+                            if *blake3::hash(&raw).as_bytes() != expected_hash {
+                                let _ = send.write_all(&[0u8]).await;
+                                return Err(LanBeamError::IntegrityMismatch {
+                                    context: format!("file_id={file_id} chunk={chunk_idx}"),
+                                    expected: hex::encode(expected_hash),
+                                    actual: hex::encode(blake3::hash(&raw).as_bytes()),
+                                });
+                            }
+
+                            let ctx = fmap
+                                .get(&file_id)
+                                .ok_or_else(|| LanBeamError::Protocol(format!("unknown file_id {file_id}")))?
+                                .clone();
+                            let pool = ctx
+                                .pool
+                                .as_ref()
+                                .ok_or_else(|| LanBeamError::Protocol("missing handle pool".into()))?
+                                .clone();
+                            let offset = chunk_idx as u64 * ctx.meta.chunk_size as u64;
+                            let raw_len = raw.len() as u64;
+                            let rpool_ret = rpool.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let res = pool.write_at(offset, &raw);
+                                rpool_ret.release(raw);
+                                res
+                            })
+                            .await
+                            .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+
+                            if let Some(tracker) = &ctx.tracker {
+                                let mut tr = tracker.lock().await;
+                                tr.bitfield.mark(chunk_idx);
+                                tr.pending_since_flush += 1;
+                                if tr.pending_since_flush >= STATE_FLUSH_CHUNKS
+                                    || tr.last_flush.elapsed() >= STATE_FLUSH_INTERVAL
+                                {
+                                    if let Ok(encoded) = bincode::serialize(&tr.bitfield) {
+                                        let sp = ctx.state_path.clone();
+                                        let _ = tokio::task::spawn_blocking(move || std::fs::write(sp, encoded)).await;
+                                    }
+                                    tr.pending_since_flush = 0;
+                                    tr.last_flush = Instant::now();
+                                }
+                            }
+
+                            send.write_all(&[1u8])
+                                .await
+                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                            let done = bdone.fetch_add(raw_len, Ordering::Relaxed) + raw_len;
+                            emit_progress(
+                                &ptx,
+                                "receive",
+                                done,
+                                total_bytes,
+                                start_time,
+                                &ctx.meta.rel_path,
+                                false,
+                                None,
+                            );
+                            Ok(())
+                        }
+                        LANE_MICRO_BUNDLE => {
+                            let mut hdr = [0u8; 37];
+                            recv.read_exact(&mut hdr)
+                                .await
+                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                            let compressed = hdr[0] == 1;
+                            let expected_hash: [u8; 32] = hdr[1..33].try_into().unwrap();
+                            let payload_len = u32::from_be_bytes(hdr[33..37].try_into().unwrap()) as usize;
+
+                            let mut payload = vec![0u8; payload_len];
+                            recv.read_exact(&mut payload)
+                                .await
+                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+                            let raw = if compressed {
+                                lz4_flex::decompress_size_prepended(&payload)
+                                    .map_err(|e| LanBeamError::Protocol(format!("lz4 bundle: {e}")))?
+                            } else {
+                                payload
+                            };
+
+                            if *blake3::hash(&raw).as_bytes() != expected_hash {
+                                let _ = send.write_all(&[0u8]).await;
+                                return Err(LanBeamError::IntegrityMismatch {
+                                    context: "micro-bundle".into(),
+                                    expected: hex::encode(expected_hash),
+                                    actual: hex::encode(blake3::hash(&raw).as_bytes()),
+                                });
+                            }
+
+                            let mut cursor = 0usize;
+                            let mut total_written = 0u64;
+                            while cursor + 8 <= raw.len() {
+                                let fid = u32::from_be_bytes(raw[cursor..cursor + 4].try_into().unwrap());
+                                let flen = u32::from_be_bytes(raw[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+                                cursor += 8;
+                                if cursor + flen > raw.len() {
+                                    return Err(LanBeamError::Protocol("truncated micro-bundle entry".into()));
+                                }
+                                let ctx = fmap
+                                    .get(&fid)
+                                    .ok_or_else(|| LanBeamError::Protocol(format!("unknown bundle file_id {fid}")))?;
+                                let mut out_f = File::create(to_extended_path(&ctx.final_path))?;
+                                out_f.write_all(&raw[cursor..cursor + flen])?;
+                                out_f.flush()?;
+                                apply_mtime(&ctx.final_path, ctx.meta.mtime_secs);
+                                cursor += flen;
+                                total_written += flen as u64;
+                            }
+
+                            send.write_all(&[1u8])
+                                .await
+                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                            let done = bdone.fetch_add(total_written, Ordering::Relaxed) + total_written;
+                            emit_progress(
+                                &ptx,
+                                "receive",
+                                done,
+                                total_bytes,
+                                start_time,
+                                "Small-file bundle",
+                                false,
+                                None,
+                            );
+                            Ok(())
+                        }
+                        other => Err(LanBeamError::Protocol(format!("unknown lane {other}"))),
+                    }
+                });
+            }
+        }
+    }
+
+    while let Some(res) = workers.join_next().await {
+        res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+    }
+
+    // 3. Finalize large files: drop handle pool, single sync_all(), atomic rename with AV retry, remove .state
+    for ctx in file_map.values() {
+        if ctx.meta.size >= crate::manifest::SMALL_FILE_THRESHOLD && ctx.part_path.exists() {
+            if let Some(pool) = &ctx.pool {
+                pool.handles.lock().unwrap().clear();
+            }
+            if let Ok(f) = OpenOptions::new().write(true).open(to_extended_path(&ctx.part_path)) {
+                let _ = f.sync_all();
+            }
+            if ctx.final_path.exists() && conflict_policy == ConflictPolicy::Overwrite {
+                let _ = std::fs::remove_file(to_extended_path(&ctx.final_path));
+            }
+            rename_with_retry(&ctx.part_path, &ctx.final_path)?;
+            let _ = std::fs::remove_file(&ctx.state_path);
+            apply_mtime(&ctx.final_path, ctx.meta.mtime_secs);
+        }
+    }
+
+    write_framed(&mut ctrl_send, &true).await?;
+    let _ = ctrl_send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ctrl_recv.read_to_end(16)).await;
+
+    emit_progress(
+        &progress_tx,
+        "receive",
+        manifest.total_bytes,
+        manifest.total_bytes,
+        start_time,
+        "Complete",
+        true,
+        None,
+    );
+    Ok(manifest)
+}
+
+pub(crate) fn resolve_conflict_path(
+    target: &Path,
+    policy: ConflictPolicy,
+    skip_files: &mut HashSet<u32>,
+    file_id: u32,
+) -> Result<PathBuf> {
+    if !target.exists() {
+        return Ok(target.to_path_buf());
+    }
+    match policy {
+        ConflictPolicy::Overwrite => Ok(target.to_path_buf()),
+        ConflictPolicy::Skip => {
+            skip_files.insert(file_id);
+            Ok(target.to_path_buf())
+        }
+        ConflictPolicy::Rename => {
+            let parent = target.parent().unwrap_or_else(|| Path::new("."));
+            let stem = target
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            let ext = target
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            let mut idx = 1usize;
+            loop {
+                let cand = parent.join(format!("{stem} ({idx}){ext}"));
+                if !cand.exists() {
+                    return Ok(cand);
+                }
+                idx += 1;
+            }
+        }
+    }
+}
+
+fn apply_mtime(path: &Path, mtime_secs: i64) {
+    if mtime_secs > 0
+        && let Some(ts) = UNIX_EPOCH.checked_add(Duration::from_secs(mtime_secs as u64))
+        && let Ok(f) = OpenOptions::new().write(true).open(to_extended_path(path))
+    {
+        let _ = f.set_modified(ts);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_progress(
+    tx: &Option<broadcast::Sender<TransferProgress>>,
+    direction: &str,
+    bytes_done: u64,
+    total_bytes: u64,
+    start_time: Instant,
+    current_file: &str,
+    finished: bool,
+    error: Option<String>,
+) {
+    if let Some(sender) = tx {
+        let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (bytes_done as f64 / (1024.0 * 1024.0)) / elapsed;
+        let _ = sender.send(TransferProgress {
+            direction: direction.to_string(),
+            bytes_done,
+            total_bytes,
+            speed_mbps,
+            current_file: current_file.to_string(),
+            finished,
+            error,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::NodeIdentity;
+    use crate::manifest::build_manifest;
+    use crate::transport::{CongestionMode, connect_to_peer, start_quic_servers};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn independent_handles_have_zero_cursor_race() {
+        let dir = std::env::temp_dir().join("lanbeam_cursor_race_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("test.bin");
+        let f = File::create(&file_path).unwrap();
+        f.set_len(8 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let pool = Arc::new(FileHandlePool::new(file_path.clone()));
+        let mut threads = Vec::new();
+        for i in 0..8u8 {
+            let p = pool.clone();
+            threads.push(std::thread::spawn(move || {
+                let buf = vec![i + 1; 1024 * 1024];
+                p.write_at(i as u64 * 1024 * 1024, &buf).unwrap();
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        drop(pool);
+
+        let data = std::fs::read(&file_path).unwrap();
+        for i in 0..8usize {
+            let slice = &data[i * 1024 * 1024..(i + 1) * 1024 * 1024];
+            assert!(slice.iter().all(|&b| b == (i as u8 + 1)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn end_to_end_quic_dual_lane_transfer() {
+        let base = std::env::temp_dir().join("lanbeam_e2e_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        File::create(src_dir.join("empty.txt")).unwrap();
+        std::fs::write(src_dir.join("hello.txt"), b"hello direct lan! ".repeat(100)).unwrap();
+        let large_data: Vec<u8> = (0..1_200_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(src_dir.join("large.bin"), &large_data).unwrap();
+
+        let id = NodeIdentity::generate().unwrap();
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "123-456";
+
+        let dst_clone = dst_dir.clone();
+        let recv_task = tokio::spawn(async move {
+            let conn = rx.recv().await.unwrap();
+            receive_connection(conn, &dst_clone, pin, ConflictPolicy::Overwrite, None).await
+        });
+
+        let manifest = build_manifest(&[src_dir.clone()]).unwrap();
+        let (ep, conn) = connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+
+        let (send_res, recv_res) = tokio::join!(
+            send_batch(&conn, &manifest, pin, 4, true, None),
+            recv_task
+        );
+        send_res.unwrap();
+        recv_res.unwrap().unwrap();
+        ep.wait_idle().await;
+
+        assert_eq!(std::fs::read(dst_dir.join("src/empty.txt")).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::read(dst_dir.join("src/hello.txt")).unwrap(),
+            b"hello direct lan! ".repeat(100)
+        );
+        assert_eq!(std::fs::read(dst_dir.join("src/large.bin")).unwrap(), large_data);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn resume_after_interruption_skips_completed_chunks() {
+        let base = std::env::temp_dir().join("lanbeam_resume_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_file = base.join("big.bin");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let data: Vec<u8> = (0..2_000_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_file, &data).unwrap();
+
+        // Pre-populate chunk 0 & 1 of 4 in .lanbeam.part and .lanbeam.state
+        let part_path = dst_dir.join("big.bin.lanbeam.part");
+        let state_path = dst_dir.join("big.bin.lanbeam.state");
+        let mut pf = File::create(&part_path).unwrap();
+        pf.set_len(data.len() as u64).unwrap();
+        pf.write_all(&data[..1024 * 1024]).unwrap(); // First 2 chunks (512 KiB each)
+        drop(pf);
+
+        let mut bf = ResumeBitfield::new(data.len() as u64, 512 * 1024, 4);
+        bf.mark(0);
+        bf.mark(1);
+        std::fs::write(&state_path, bincode::serialize(&bf).unwrap()).unwrap();
+
+        let id = NodeIdentity::generate().unwrap();
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "777-888";
+
+        let dst_clone = dst_dir.clone();
+        let recv_task = tokio::spawn(async move {
+            let conn = rx.recv().await.unwrap();
+            receive_connection(conn, &dst_clone, pin, ConflictPolicy::Overwrite, None).await
+        });
+
+        let manifest = build_manifest(&[src_file]).unwrap();
+        let (ep, conn) = connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+
+        let (send_res, recv_res) = tokio::join!(
+            send_batch(&conn, &manifest, pin, 4, false, None),
+            recv_task
+        );
+        send_res.unwrap();
+        recv_res.unwrap().unwrap();
+        ep.wait_idle().await;
+
+        assert!(!part_path.exists());
+        assert!(!state_path.exists());
+        assert_eq!(std::fs::read(dst_dir.join("big.bin")).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn wrong_pin_rejected_over_quic() {
+        let base = std::env::temp_dir().join("lanbeam_wrong_pin_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src_file = base.join("secret.txt");
+        std::fs::write(&src_file, b"top secret").unwrap();
+
+        let id = NodeIdentity::generate().unwrap();
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+
+        let dst_clone = base.join("dst");
+        let recv_task = tokio::spawn(async move {
+            let conn = rx.recv().await.unwrap();
+            receive_connection(conn, &dst_clone, "111-222", ConflictPolicy::Rename, None).await
+        });
+
+        let manifest = build_manifest(&[src_file]).unwrap();
+        let (_ep, conn) = connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+
+        let (send_res, recv_res) = tokio::join!(
+            send_batch(&conn, &manifest, "999-000", 2, false, None),
+            recv_task
+        );
+        assert!(send_res.is_err());
+        assert!(matches!(recv_res.unwrap(), Err(LanBeamError::AuthFailed)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn conflict_policy_rename_preserves_existing() {
+        let base = std::env::temp_dir().join("lanbeam_conflict_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let orig = base.join("report.txt");
+        std::fs::write(&orig, b"old").unwrap();
+
+        let mut skip = HashSet::new();
+        let resolved = resolve_conflict_path(&orig, ConflictPolicy::Rename, &mut skip, 0).unwrap();
+        assert_eq!(resolved, base.join("report (1).txt"));
+        assert!(skip.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn throughput_loopback_benchmark() {
+        let base = std::env::temp_dir().join("lanbeam_bench_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_file = base.join("32mb.bin");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let data = vec![0xABu8; 32 * 1024 * 1024];
+        std::fs::write(&src_file, &data).unwrap();
+
+        let id = NodeIdentity::generate().unwrap();
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "555-666";
+
+        let dst_clone = dst_dir.clone();
+        let recv_task = tokio::spawn(async move {
+            let conn = rx.recv().await.unwrap();
+            receive_connection(conn, &dst_clone, pin, ConflictPolicy::Overwrite, None).await
+        });
+
+        let manifest = build_manifest(&[src_file]).unwrap();
+        let (ep, conn) = connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+
+        let t0 = Instant::now();
+        let (send_res, recv_res) = tokio::join!(
+            send_batch(&conn, &manifest, pin, 16, false, None),
+            recv_task
+        );
+        send_res.unwrap();
+        recv_res.unwrap().unwrap();
+        let secs = t0.elapsed().as_secs_f64().max(0.001);
+        println!("32 MiB loopback QUIC throughput (16 streams): {:.1} MB/s ({:.3}s)", 32.0 / secs, secs);
+        ep.wait_idle().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zero_loss_resume_flush_on_drop() {
+        let dir = std::env::temp_dir().join("lanbeam_drop_flush_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("f.bin.lanbeam.part");
+        let state_path = dir.join("f.bin.lanbeam.state");
+        std::fs::write(&part_path, b"partial").unwrap();
+
+        {
+            let mut bf = ResumeBitfield::new(1024 * 1024, 512 * 1024, 2);
+            bf.mark(0);
+            let _ctx = ReceiveFileCtx {
+                meta: FileMeta {
+                    id: 0,
+                    rel_path: "f.bin".into(),
+                    size: 1024 * 1024,
+                    chunk_size: 512 * 1024,
+                    mtime_secs: 0,
+                    try_compress: false,
+                    source_path: PathBuf::new(),
+                },
+                final_path: dir.join("f.bin"),
+                part_path: part_path.clone(),
+                state_path: state_path.clone(),
+                pool: None,
+                tracker: Some(Mutex::new(FileStateTracker {
+                    bitfield: bf,
+                    pending_since_flush: 1,
+                    last_flush: Instant::now(),
+                })),
+            };
+        }
+
+        let loaded: ResumeBitfield =
+            bincode::deserialize(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert!(loaded.contains(0));
+        assert!(!loaded.contains(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
