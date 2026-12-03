@@ -219,9 +219,16 @@ mod tests {
     fn extended_path_normalizes_dot_and_parent_segments() {
         let p = to_extended_path(Path::new("./lanbeam-received/sub/../file.txt"));
         let s = p.to_string_lossy();
-        assert!(!s.contains("/"));
-        assert!(!s.contains(r"\.\"));
-        assert!(!s.contains(r"\..\"));
-        assert!(s.ends_with(r"lanbeam-received\file.txt") || s.ends_with("lanbeam-received/file.txt"));
+        #[cfg(windows)]
+        {
+            assert!(!s.contains("/"));
+            assert!(!s.contains(r"\.\"));
+            assert!(!s.contains(r"\..\"));
+            assert!(s.ends_with(r"lanbeam-received\file.txt"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(s, "./lanbeam-received/sub/../file.txt");
+        }
     }
 }
