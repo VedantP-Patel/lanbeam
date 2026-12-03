@@ -1,9 +1,14 @@
 use std::path::{Path, PathBuf};
 
-/// Converts a path into a Windows `\\?\` extended-length path when needed to bypass `MAX_PATH` (260).
+/// Converts a path into a Windows `\\?\` extended-length path when needed to bypass `MAX_PATH` (260),
+/// lexically normalizing `.`, `..`, and `/` separators (which Win32 verbatim paths do not normalize).
 pub fn to_extended_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
+        let s_raw = path.to_string_lossy();
+        if s_raw.starts_with(r"\\?\") {
+            return path.to_path_buf();
+        }
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -11,9 +16,27 @@ pub fn to_extended_path(path: &Path) -> PathBuf {
                 .map(|cwd| cwd.join(path))
                 .unwrap_or_else(|_| path.to_path_buf())
         };
-        let s = abs.to_string_lossy();
+        let mut normalized = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    normalized.push(comp.as_os_str());
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if matches!(
+                        normalized.components().next_back(),
+                        Some(std::path::Component::Normal(_))
+                    ) {
+                        normalized.pop();
+                    }
+                }
+                std::path::Component::Normal(c) => normalized.push(c),
+            }
+        }
+        let s = normalized.to_string_lossy();
         if s.starts_with(r"\\?\") {
-            abs
+            normalized
         } else if let Some(rest) = s.strip_prefix(r"\\") {
             PathBuf::from(format!(r"\\?\UNC\{rest}"))
         } else {
@@ -118,8 +141,9 @@ pub fn open_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
 /// Checks if a destination filesystem is FAT32 (4 GiB - 1 byte max file size).
 /// Returns an error early if `size > 4_294_967_295` on a FAT32 volume.
 pub fn check_disk_limits(dest_dir: &Path, total_needed: u64, max_single_file: u64) -> crate::error::Result<()> {
-    std::fs::create_dir_all(to_extended_path(dest_dir))?;
-    let available = fs2::available_space(dest_dir)?;
+    let ext_dir = to_extended_path(dest_dir);
+    std::fs::create_dir_all(&ext_dir)?;
+    let available = fs2::available_space(&ext_dir).or_else(|_| fs2::available_space(dest_dir))?;
     if available < total_needed {
         return Err(crate::error::LanBeamError::InsufficientSpace {
             needed: total_needed,
@@ -185,4 +209,19 @@ fn is_fat32(path: &Path) -> bool {
     let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
     let name = String::from_utf16_lossy(&fs_name[..len]);
     name.eq_ignore_ascii_case("FAT32")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_path_normalizes_dot_and_parent_segments() {
+        let p = to_extended_path(Path::new("./lanbeam-received/sub/../file.txt"));
+        let s = p.to_string_lossy();
+        assert!(!s.contains("/"));
+        assert!(!s.contains(r"\.\"));
+        assert!(!s.contains(r"\..\"));
+        assert!(s.ends_with(r"lanbeam-received\file.txt") || s.ends_with("lanbeam-received/file.txt"));
+    }
 }

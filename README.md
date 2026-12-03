@@ -11,12 +11,15 @@ LANBeam is a single standalone executable (`lanbeam.exe`) with **zero runtime de
 
 ## Quick Start (Fresh PC / Zero Setup)
 
+Download the latest standalone binary from [GitHub Releases](https://github.com/VedantP-Patel/lanbeam/releases/latest) (`lanbeam-windows-x64.exe` for Windows, or build/download for Linux/macOS):
+
 1. **Double-click `lanbeam-windows-x64.exe`** (or run `lanbeam web`).
    - It automatically starts the QUIC receiver + embedded Web UI and opens `http://127.0.0.1:8080` in your browser.
-   - Use **Send (QUIC)** on any discovered peer card to push local files/folders at full QUIC speed, **Open Folder** to view received files, or drag-and-drop folders directly in the browser.
+   - From the **host browser (`127.0.0.1`)**, use **Send (QUIC)** on any discovered peer card to push local files/folders at full QUIC speed, **Open Folder** to view received files, or drag-and-drop folders directly in the browser.
+   - Plugging in a direct Ethernet cable *before or after* starting LANBeam is hot-detected within 3 seconds (`169.254.x.x`), with automatic fallback to LAN/Wi-Fi if a firewall blocks direct-link ports.
 2. **On the other PC / Phone**:
-   - **Option A (Zero Download)**: Open the displayed LAN / `169.254.x.x` URL or scan the QR code to drag-and-drop files & folders directly in the browser.
-   - **Option B (Maximum Speed QUIC)**: Click **"Download Portable App (.exe)"** in the Web UI to pull `lanbeam.exe` directly over the LAN, or copy `lanbeam-windows-x64.exe` via USB.
+   - **Option A (Zero Download)**: Open the displayed LAN / `169.254.x.x` URL or scan the QR code to drag-and-drop files & folders directly in the browser (remote-control endpoints `Send (QUIC)` and `Open Folder` are restricted to the host PC's `127.0.0.1` browser for security).
+   - **Option B (Maximum Speed QUIC)**: Click **"Download Portable App (.exe)"** in the Web UI (or download from [GitHub Releases](https://github.com/VedantP-Patel/lanbeam/releases/latest)) to pull `lanbeam.exe` directly over the LAN.
 
 ---
 
@@ -56,3 +59,4 @@ You can also **drag and drop any file or folder directly onto `lanbeam.exe`** in
 - [Direct PC-to-PC Ethernet Setup Guide](docs/DIRECT_LAN_SETUP.md)
 - [Wire Protocol & Architecture](docs/ARCHITECTURE.md)
 - [Troubleshooting & Error Reference](docs/TROUBLESHOOTING.md)
+- [Changelog](CHANGELOG.md)

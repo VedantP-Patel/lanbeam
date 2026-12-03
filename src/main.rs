@@ -9,7 +9,7 @@ mod web;
 mod win_sys;
 
 use std::io::{self, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +23,7 @@ use crate::crypto::{NodeIdentity, generate_pin};
 use crate::discovery::{PeerRegistry, list_active_ipv4_nics, spawn_discovery};
 use crate::manifest::{ConflictPolicy, build_manifest};
 use crate::transfer::{TransferProgress, receive_connection, send_batch};
-use crate::transport::{CongestionMode, connect_to_peer, start_quic_servers};
+use crate::transport::{CongestionMode, connect_with_fallback, infer_local_bind_ip, start_quic_servers};
 use crate::web::{WebState, bind_web_listener, build_router};
 
 #[tokio::main]
@@ -107,19 +107,19 @@ async fn run_send(
     spawn_discovery(peer_id, 0, 0, identity.fingerprint_hex(), registry.clone());
 
     let local_nics = list_active_ipv4_nics();
-    let (target_ip, target_port, local_bind, expected_fp) = if let Some(ref target) = to {
+    let (routes, target_port, expected_fp) = if let Some(ref target) = to {
         if let Ok(ip) = target.parse::<Ipv4Addr>() {
-            (ip, port, None, None)
+            (vec![(ip, infer_local_bind_ip(ip))], port, None)
         } else {
             let peer = wait_for_peer(&registry, target, Duration::from_secs(6)).await?;
-            let (ip, lbind) = peer
-                .best_route(&local_nics)
-                .ok_or_else(|| anyhow::anyhow!("No reachable IP for peer {}", peer.hostname))?;
-            (ip, peer.quic_port, lbind, peer.fingerprint_bytes())
+            let routes = peer.candidate_routes(&local_nics);
+            if routes.is_empty() {
+                anyhow::bail!("No reachable IP for peer {}", peer.hostname);
+            }
+            (routes, peer.quic_port, peer.fingerprint_bytes())
         }
     } else {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let peers = registry.list_active().await;
+        let peers = wait_for_any_peers(&registry, Duration::from_secs(3)).await;
         if peers.is_empty() {
             anyhow::bail!(
                 "No LANBeam peers discovered. Run `lanbeam receive` on the target PC or pass `--to <IP>`."
@@ -140,10 +140,11 @@ async fn run_send(
             let idx: usize = line.trim().parse::<usize>().unwrap_or(1).saturating_sub(1);
             peers.into_iter().nth(idx).ok_or_else(|| anyhow::anyhow!("Invalid selection"))?
         };
-        let (ip, lbind) = chosen
-            .best_route(&local_nics)
-            .ok_or_else(|| anyhow::anyhow!("No reachable IP for peer"))?;
-        (ip, chosen.quic_port, lbind, chosen.fingerprint_bytes())
+        let routes = chosen.candidate_routes(&local_nics);
+        if routes.is_empty() {
+            anyhow::bail!("No reachable IP for peer");
+        }
+        (routes, chosen.quic_port, chosen.fingerprint_bytes())
     };
 
     let pin_str = match pin {
@@ -157,8 +158,11 @@ async fn run_send(
         }
     };
 
-    println!("Connecting to {target_ip}:{target_port} via QUIC...");
-    let (ep, conn) = connect_to_peer(target_ip, target_port, local_bind, expected_fp, cc).await?;
+    println!("Connecting to {}:{} via QUIC...", routes[0].0, target_port);
+    let (chosen_ip, ep, conn) = connect_with_fallback(&routes, target_port, expected_fp, cc).await?;
+    if chosen_ip != routes[0].0 {
+        println!("Connected via fallback route {chosen_ip}:{target_port}");
+    }
 
     let (ptx, mut prx) = broadcast::channel::<TransferProgress>(128);
     let pb = ProgressBar::new(manifest.total_bytes);
@@ -223,37 +227,41 @@ async fn run_receive(
             Some(conn) = conn_rx.recv() => {
                 let remote = conn.remote_address();
                 println!("\nIncoming connection from {remote}...");
-                let (ptx, mut prx) = broadcast::channel::<TransferProgress>(128);
-                let prog_task = tokio::spawn(async move {
-                    let mut pb: Option<ProgressBar> = None;
-                    while let Ok(p) = prx.recv().await {
-                        let bar = pb.get_or_insert_with(|| {
-                            let b = ProgressBar::new(p.total_bytes);
-                            b.set_style(
-                                ProgressStyle::default_bar()
-                                    .template("[{elapsed_precise}] [{bar:40.green/black}] {bytes}/{total_bytes} ({bytes_per_sec})")
-                                    .unwrap()
-                                    .progress_chars("=>-"),
-                            );
-                            b
-                        });
-                        bar.set_position(p.bytes_done);
-                        if p.finished {
-                            bar.finish_with_message("Received!");
-                            break;
+                let out_c = out.clone();
+                let pin_c = pin_str.clone();
+                tokio::spawn(async move {
+                    let (ptx, mut prx) = broadcast::channel::<TransferProgress>(128);
+                    let prog_task = tokio::spawn(async move {
+                        let mut pb: Option<ProgressBar> = None;
+                        while let Ok(p) = prx.recv().await {
+                            let bar = pb.get_or_insert_with(|| {
+                                let b = ProgressBar::new(p.total_bytes);
+                                b.set_style(
+                                    ProgressStyle::default_bar()
+                                        .template("[{elapsed_precise}] [{bar:40.green/black}] {bytes}/{total_bytes} ({bytes_per_sec})")
+                                        .unwrap()
+                                        .progress_chars("=>-"),
+                                );
+                                b
+                            });
+                            bar.set_position(p.bytes_done);
+                            if p.finished {
+                                bar.finish_with_message("Received!");
+                                break;
+                            }
+                        }
+                    });
+                    match receive_connection(conn, &out_c, &pin_c, conflict, Some(ptx)).await {
+                        Ok(m) => {
+                            let _ = prog_task.await;
+                            println!("Completed {} file(s) into {}", m.large_files.len() + m.small_files.len(), out_c.display());
+                        }
+                        Err(e) => {
+                            let _ = prog_task.await;
+                            eprintln!("Transfer failed: {e}");
                         }
                     }
                 });
-                match receive_connection(conn, &out, &pin_str, conflict, Some(ptx)).await {
-                    Ok(m) => {
-                        let _ = prog_task.await;
-                        println!("Completed {} file(s) into {}", m.large_files.len() + m.small_files.len(), out.display());
-                    }
-                    Err(e) => {
-                        let _ = prog_task.await;
-                        eprintln!("Transfer failed: {e}");
-                    }
-                }
             }
         }
     }
@@ -325,11 +333,14 @@ async fn run_web(
     });
 
     let app = build_router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     Ok(())
 }
 
@@ -357,6 +368,25 @@ async fn run_peers(timeout_secs: u64) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+async fn wait_for_any_peers(
+    registry: &PeerRegistry,
+    timeout: Duration,
+) -> Vec<crate::discovery::DiscoveredPeer> {
+    let start = tokio::time::Instant::now();
+    let min_wait = Duration::from_millis(2200);
+    loop {
+        let peers = registry.list_active().await;
+        if peers.iter().any(|p| p.has_direct_ethernet && p.quic_port > 0) {
+            return peers;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout || (elapsed >= min_wait && !peers.is_empty()) {
+            return peers;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 async fn wait_for_peer(

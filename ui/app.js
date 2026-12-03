@@ -51,25 +51,31 @@ async function collectEntry(entry, prefix, out) {
 async function uploadFileList(items) {
   if (!items.length) return;
   progressBox.classList.remove('hidden');
+  progressFill.style.background = '';
   const totalBytes = items.reduce((a, b) => a + b.file.size, 0) || 1;
   let doneBytes = 0;
   const started = performance.now();
 
-  for (const { file, relPath } of items) {
-    progressLabel.textContent = `Uploading ${relPath}...`;
-    await uploadSingleRaw(file, relPath, loaded => {
-      const current = doneBytes + loaded;
-      const pct = Math.min(100, (current / totalBytes) * 100);
-      const sec = Math.max(0.01, (performance.now() - started) / 1000);
-      const mbps = (current / (1024 * 1024)) / sec;
-      progressFill.style.width = `${pct.toFixed(1)}%`;
-      progressSpeed.textContent = `${mbps.toFixed(1)} MB/s`;
-    });
-    doneBytes += file.size;
+  try {
+    for (const { file, relPath } of items) {
+      progressLabel.textContent = `Uploading ${relPath}...`;
+      await uploadSingleRaw(file, relPath, loaded => {
+        const current = doneBytes + loaded;
+        const pct = Math.min(100, (current / totalBytes) * 100);
+        const sec = Math.max(0.01, (performance.now() - started) / 1000);
+        const mbps = (current / (1024 * 1024)) / sec;
+        progressFill.style.width = `${pct.toFixed(1)}%`;
+        progressSpeed.textContent = `${mbps.toFixed(1)} MB/s`;
+      });
+      doneBytes += file.size;
+    }
+    progressLabel.textContent = `Uploaded ${items.length} item(s)`;
+    progressFill.style.width = '100%';
+    loadFiles();
+  } catch (err) {
+    progressFill.style.background = '#ef4444';
+    progressLabel.textContent = `Upload error: ${err.message || err}`;
   }
-  progressLabel.textContent = `Uploaded ${items.length} item(s)`;
-  progressFill.style.width = '100%';
-  loadFiles();
 }
 
 function uploadSingleRaw(file, relPath, onProgress) {
@@ -105,10 +111,22 @@ async function loadPeers() {
   }
   box.innerHTML = peers.map(p => {
     const badge = p.has_direct_ethernet ? '<span class="badge badge-direct">Direct Ethernet</span>' : '<span class="badge badge-lan">LAN</span>';
-    const ip = p.link_local_ips[0] || p.ips[0] || '';
-    return `<div class="list-item"><div><strong>${escapeHtml(p.hostname)}</strong> ${badge}<div class="subtitle"><code>${ip}:${p.quic_port}</code></div></div><div class="btn-row" style="margin-top:0"><button class="btn btn-small" onclick="sendToPeer(${JSON.stringify(p.peer_id)}, ${JSON.stringify(p.hostname)})">Send (QUIC)</button><a class="btn btn-small" href="http://${ip}:${p.web_port}" target="_blank">Open UI</a></div></div>`;
+    const ip = (p.link_local_ips && p.link_local_ips[0]) || (p.ips && p.ips[0]) || '';
+    const sendBtn = p.quic_port > 0
+      ? `<button class="btn btn-small send-peer-btn" type="button" data-peer-id="${escapeHtml(p.peer_id)}" data-hostname="${escapeHtml(p.hostname)}">Send (QUIC)</button>`
+      : '';
+    const openBtn = (p.web_port > 0 && ip)
+      ? `<a class="btn btn-small" href="http://${escapeHtml(ip)}:${p.web_port}" target="_blank">Open UI</a>`
+      : '';
+    return `<div class="list-item"><div><strong>${escapeHtml(p.hostname)}</strong> ${badge}<div class="subtitle"><code>${escapeHtml(ip)}:${p.quic_port}</code></div></div><div class="btn-row" style="margin-top:0">${sendBtn}${openBtn}</div></div>`;
   }).join('');
 }
+
+document.getElementById('peersList').addEventListener('click', e => {
+  const btn = e.target.closest('.send-peer-btn');
+  if (!btn) return;
+  sendToPeer(btn.dataset.peerId, btn.dataset.hostname);
+});
 
 async function sendToPeer(peerId, hostname) {
   const pathStr = prompt(`Enter local file or folder path on this PC to send to ${hostname}:`);
@@ -116,6 +134,7 @@ async function sendToPeer(peerId, hostname) {
   const pin = prompt(`Enter pairing PIN shown on ${hostname}:`);
   if (!pin) return;
   progressBox.classList.remove('hidden');
+  progressFill.style.background = '';
   progressLabel.textContent = `Sending to ${hostname} via QUIC...`;
   const res = await fetch('/api/send-peer', {
     method: 'POST',
@@ -123,6 +142,7 @@ async function sendToPeer(peerId, hostname) {
     body: JSON.stringify({ peer_id: peerId, path: pathStr, pin })
   });
   if (!res.ok) {
+    progressFill.style.background = '#ef4444';
     progressLabel.textContent = `Error: ${await res.text()}`;
   }
 }
@@ -134,6 +154,12 @@ function connectWs() {
     try {
       const p = JSON.parse(ev.data);
       progressBox.classList.remove('hidden');
+      if (p.error) {
+        progressFill.style.background = '#ef4444';
+        progressLabel.textContent = `Error: ${p.error}`;
+        return;
+      }
+      progressFill.style.background = '';
       const pct = p.total_bytes ? Math.min(100, (p.bytes_done / p.total_bytes) * 100) : 0;
       progressFill.style.width = `${pct.toFixed(1)}%`;
       progressSpeed.textContent = `${p.speed_mbps.toFixed(1)} MB/s`;
@@ -167,10 +193,21 @@ async function sendSnippet() {
   loadSnippets();
 }
 
+let cachedSnippets = [];
+
 async function loadSnippets() {
-  const list = await fetch('/api/snippets').then(r => r.json());
-  document.getElementById('snippetsList').innerHTML = list.map(s => `<div class="list-item"><span>${escapeHtml(s)}</span><button class="btn btn-small" onclick="navigator.clipboard?.writeText(${JSON.stringify(s)})">Copy</button></div>`).join('');
+  cachedSnippets = await fetch('/api/snippets').then(r => r.json());
+  document.getElementById('snippetsList').innerHTML = cachedSnippets
+    .map((s, idx) => `<div class="list-item"><span>${escapeHtml(s)}</span><button class="btn btn-small copy-snippet-btn" type="button" data-idx="${idx}">Copy</button></div>`)
+    .join('');
 }
+
+document.getElementById('snippetsList').addEventListener('click', e => {
+  const btn = e.target.closest('.copy-snippet-btn');
+  if (!btn) return;
+  const text = cachedSnippets[Number(btn.dataset.idx)];
+  if (typeof text === 'string') navigator.clipboard?.writeText(text);
+});
 
 function formatBytes(b) {
   if (b < 1024) return `${b} B`;

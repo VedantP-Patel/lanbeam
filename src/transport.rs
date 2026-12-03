@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,8 +89,24 @@ fn build_client_config(expected_fp: Option<[u8; 32]>, cc: CongestionMode) -> Res
     Ok(client_cfg)
 }
 
+fn spawn_accept_loop(
+    ep: Endpoint,
+    tx: mpsc::Sender<Connection>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            let tx_inner = tx.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = incoming.await {
+                    let _ = tx_inner.send(conn).await;
+                }
+            });
+        }
+    })
+}
+
 /// Starts per-interface QUIC servers (avoiding Windows `0.0.0.0` `IP_PKTINFO` `WSAEINVAL` 10022)
-/// and forwards accepted `quinn::Connection`s to a single MPSC channel.
+/// with automatic hot-plug NIC watching, and forwards accepted `quinn::Connection`s to a single MPSC channel.
 /// Returns `(bound_port, incoming_connections_rx)`.
 pub fn start_quic_servers(
     identity: &NodeIdentity,
@@ -110,8 +127,8 @@ pub fn start_quic_servers(
         .or_else(|_| create_tuned_udp_socket(SocketAddr::V4(SocketAddrV4::new(first_ip, 0))))?;
     let actual_port = first_sock.local_addr()?.port();
 
-    let mut endpoints = Vec::new();
     let runtime = quinn::default_runtime().ok_or_else(|| LanBeamError::Protocol("no async runtime".into()))?;
+    let mut active: HashMap<Ipv4Addr, (Endpoint, tokio::task::JoinHandle<()>)> = HashMap::new();
 
     let first_ep = Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -119,7 +136,8 @@ pub fn start_quic_servers(
         first_sock,
         runtime.clone(),
     )?;
-    endpoints.push(first_ep);
+    let first_handle = spawn_accept_loop(first_ep.clone(), tx.clone());
+    active.insert(first_ip, (first_ep, first_handle));
 
     for ip in bind_ips.into_iter().skip(1) {
         if let Ok(sock) = create_tuned_udp_socket(SocketAddr::V4(SocketAddrV4::new(ip, actual_port)))
@@ -130,25 +148,68 @@ pub fn start_quic_servers(
                 runtime.clone(),
             )
         {
-            endpoints.push(ep);
+            let h = spawn_accept_loop(ep.clone(), tx.clone());
+            active.insert(ip, (ep, h));
         }
     }
 
-    for ep in endpoints {
-        let tx_clone = tx.clone();
-        tokio::spawn(async move {
-            while let Some(incoming) = ep.accept().await {
-                let tx_inner = tx_clone.clone();
-                tokio::spawn(async move {
-                    if let Ok(conn) = incoming.await {
-                        let _ = tx_inner.send(conn).await;
-                    }
-                });
+    // Watch for hot-plugged NICs (e.g. Direct Ethernet cable plugged in after startup)
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if tx.is_closed() {
+                break;
             }
-        });
-    }
+            let mut desired: HashSet<Ipv4Addr> = list_active_ipv4_nics().into_iter().map(|n| n.ip).collect();
+            desired.insert(Ipv4Addr::LOCALHOST);
+
+            active.retain(|ip, (ep, handle)| {
+                if desired.contains(ip) {
+                    true
+                } else {
+                    ep.close(0u32.into(), b"nic-removed");
+                    handle.abort();
+                    false
+                }
+            });
+
+            for ip in desired {
+                if active.contains_key(&ip) {
+                    continue;
+                }
+                if let Ok(sock) = create_tuned_udp_socket(SocketAddr::V4(SocketAddrV4::new(ip, actual_port)))
+                    && let Ok(ep) = Endpoint::new(
+                        quinn::EndpointConfig::default(),
+                        Some(server_cfg.clone()),
+                        sock,
+                        runtime.clone(),
+                    )
+                {
+                    let h = spawn_accept_loop(ep.clone(), tx.clone());
+                    active.insert(ip, (ep, h));
+                }
+            }
+        }
+    });
 
     Ok((actual_port, rx))
+}
+
+/// Infers the best local bind IP for `peer_ip` to avoid Windows `0.0.0.0` multi-NIC routing issues.
+pub fn infer_local_bind_ip(peer_ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    if peer_ip.is_loopback() {
+        return Some(Ipv4Addr::LOCALHOST);
+    }
+    let nics = list_active_ipv4_nics();
+    if peer_ip.is_link_local() {
+        return nics.iter().find(|n| n.is_link_local).map(|n| n.ip);
+    }
+    let peer_u32 = u32::from(peer_ip);
+    nics.iter()
+        .find(|n| !n.is_link_local && (u32::from(n.ip) & u32::from(n.netmask)) == (peer_u32 & u32::from(n.netmask)))
+        .map(|n| n.ip)
 }
 
 /// Connects to a peer QUIC endpoint, binding directly to `local_bind_ip` when known
@@ -160,13 +221,9 @@ pub async fn connect_to_peer(
     expected_fp: Option<[u8; 32]>,
     cc: CongestionMode,
 ) -> Result<(Endpoint, Connection)> {
-    let bind_ip = local_bind_ip.unwrap_or_else(|| {
-        if peer_ip.is_loopback() {
-            Ipv4Addr::LOCALHOST
-        } else {
-            Ipv4Addr::UNSPECIFIED
-        }
-    });
+    let bind_ip = local_bind_ip
+        .or_else(|| infer_local_bind_ip(peer_ip))
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
     let sock = create_tuned_udp_socket(SocketAddr::V4(SocketAddrV4::new(bind_ip, 0)))?;
     let runtime = quinn::default_runtime().ok_or_else(|| LanBeamError::Protocol("no async runtime".into()))?;
     let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime)?;
@@ -180,4 +237,40 @@ pub async fn connect_to_peer(
         .map_err(|e| LanBeamError::PeerUnreachable(format!("{target}: {e}")))?;
 
     Ok((endpoint, conn))
+}
+
+/// Attempts candidate routes in priority order, falling back cleanly if a route (e.g. firewalled `169.254.x.x`)
+/// times out or refuses connection.
+pub async fn connect_with_fallback(
+    routes: &[(Ipv4Addr, Option<Ipv4Addr>)],
+    quic_port: u16,
+    expected_fp: Option<[u8; 32]>,
+    cc: CongestionMode,
+) -> Result<(Ipv4Addr, Endpoint, Connection)> {
+    if routes.is_empty() {
+        return Err(LanBeamError::PeerUnreachable("No candidate routes available".into()));
+    }
+    let mut last_err = None;
+    let use_timeout = routes.len() > 1;
+    for &(peer_ip, local_bind) in routes {
+        let fut = connect_to_peer(peer_ip, quic_port, local_bind, expected_fp, cc);
+        let attempt = if use_timeout {
+            match tokio::time::timeout(Duration::from_millis(3500), fut).await {
+                Ok(res) => res,
+                Err(_) => Err(LanBeamError::PeerUnreachable(format!(
+                    "{peer_ip}:{quic_port}: connection timed out"
+                ))),
+            }
+        } else {
+            fut.await
+        };
+        match attempt {
+            Ok((ep, conn)) => return Ok((peer_ip, ep, conn)),
+            Err(e) => {
+                tracing::warn!("Route {peer_ip}:{quic_port} failed ({e}); trying fallback...");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| LanBeamError::PeerUnreachable("All routes failed".into())))
 }

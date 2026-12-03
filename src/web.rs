@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Request, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -22,7 +22,7 @@ use tokio_util::io::StreamReader;
 use crate::discovery::{LocalNicInfo, PeerRegistry, list_active_ipv4_nics};
 use crate::manifest::{ConflictPolicy, build_manifest, sanitize_rel_path};
 use crate::transfer::{TransferProgress, resolve_conflict_path, send_batch};
-use crate::transport::{CongestionMode, connect_to_peer};
+use crate::transport::{CongestionMode, connect_with_fallback};
 use crate::win_sys::{rename_with_retry, to_extended_path};
 
 #[derive(RustEmbed)]
@@ -133,9 +133,10 @@ async fn api_info(State(st): State<WebState>) -> Json<NodeInfoResponse> {
 
 async fn api_qr(State(st): State<WebState>) -> impl IntoResponse {
     let nics = list_active_ipv4_nics();
+    // Prefer LAN/Wi-Fi IP for phone QR scanning; fall back to Direct Ethernet if only link-local exists
     let preferred_ip = nics
         .iter()
-        .find(|n| n.is_link_local)
+        .find(|n| !n.is_link_local)
         .or_else(|| nics.first())
         .map(|n| n.ip)
         .unwrap_or(Ipv4Addr::LOCALHOST);
@@ -157,39 +158,45 @@ async fn api_peers(State(st): State<WebState>) -> Json<Vec<crate::discovery::Dis
 }
 
 async fn api_list_files(State(st): State<WebState>) -> Json<Vec<SharedFileEntry>> {
-    let mut entries = Vec::new();
-    let walker = ignore::WalkBuilder::new(&st.out_dir)
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .ignore(false)
-        .follow_links(false)
-        .build();
+    let out_dir = st.out_dir.clone();
+    let entries = tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        let walker = ignore::WalkBuilder::new(&out_dir)
+            .hidden(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
+            .follow_links(false)
+            .build();
 
-    for dent in walker.flatten() {
-        let Some(ft) = dent.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
-            continue;
+        for dent in walker.flatten() {
+            let Some(ft) = dent.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let rel = dent
+                .path()
+                .strip_prefix(&out_dir)
+                .unwrap_or(dent.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.ends_with(".lanbeam.part") || rel.ends_with(".lanbeam.state") {
+                continue;
+            }
+            if let Ok(meta) = dent.metadata() {
+                entries.push(SharedFileEntry {
+                    name: rel,
+                    size: meta.len(),
+                });
+            }
         }
-        let rel = dent
-            .path()
-            .strip_prefix(&st.out_dir)
-            .unwrap_or(dent.path())
-            .to_string_lossy()
-            .replace('\\', "/");
-        if rel.ends_with(".lanbeam.part") || rel.ends_with(".lanbeam.state") {
-            continue;
-        }
-        if let Ok(meta) = dent.metadata() {
-            entries.push(SharedFileEntry {
-                name: rel,
-                size: meta.len(),
-            });
-        }
-    }
+        entries
+    })
+    .await
+    .unwrap_or_default();
     Json(entries)
 }
 
@@ -301,35 +308,76 @@ async fn api_upload_raw(
     Ok(StatusCode::OK)
 }
 
-async fn api_open_folder(State(st): State<WebState>) -> StatusCode {
+async fn api_open_folder(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<WebState>,
+) -> StatusCode {
+    if !addr.ip().is_loopback() {
+        return StatusCode::FORBIDDEN;
+    }
     let _ = open::that(&st.out_dir);
     StatusCode::OK
 }
 
 async fn api_send_peer(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(st): State<WebState>,
     Json(req): Json<SendPeerRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    if !addr.ip().is_loopback() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Remote peer-send is disabled; open the Web UI on the host PC".to_string(),
+        ));
+    }
     let peer = st
         .registry
         .find_by_query(&req.peer_id)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Peer not found".to_string()))?;
     let local_nics = list_active_ipv4_nics();
-    let (ip, lbind) = peer
-        .best_route(&local_nics)
-        .ok_or_else(|| (StatusCode::BAD_GATEWAY, "No reachable IP for peer".to_string()))?;
+    let routes = peer.candidate_routes(&local_nics);
+    if routes.is_empty() {
+        return Err((StatusCode::BAD_GATEWAY, "No reachable IP for peer".to_string()));
+    }
     let manifest = build_manifest(&[PathBuf::from(&req.path)])
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let total_bytes = manifest.total_bytes;
     let fp = peer.fingerprint_bytes();
     let qport = peer.quic_port;
     let ptx = st.progress_tx.clone();
     let pin = req.pin;
+    let label = req.path;
 
     tokio::spawn(async move {
-        if let Ok((ep, conn)) = connect_to_peer(ip, qport, lbind, fp, CongestionMode::Cubic).await {
-            let _ = send_batch(&conn, &manifest, &pin, 16, true, Some(ptx)).await;
-            ep.wait_idle().await;
+        match connect_with_fallback(&routes, qport, fp, CongestionMode::Cubic).await {
+            Ok((_chosen_ip, ep, conn)) => {
+                if let Err(e) = send_batch(&conn, &manifest, &pin, 16, true, Some(ptx.clone())).await {
+                    eprintln!("Web QUIC send error: {e}");
+                    let _ = ptx.send(TransferProgress {
+                        direction: "send".into(),
+                        bytes_done: 0,
+                        total_bytes,
+                        speed_mbps: 0.0,
+                        current_file: label,
+                        finished: true,
+                        error: Some(e.to_string()),
+                    });
+                }
+                ep.wait_idle().await;
+            }
+            Err(e) => {
+                eprintln!("Web QUIC connect error: {e}");
+                let _ = ptx.send(TransferProgress {
+                    direction: "send".into(),
+                    bytes_done: 0,
+                    total_bytes,
+                    speed_mbps: 0.0,
+                    current_file: label,
+                    finished: true,
+                    error: Some(e.to_string()),
+                });
+            }
         }
     });
     Ok(StatusCode::ACCEPTED)
@@ -408,7 +456,11 @@ mod tests {
         };
         let app = build_router(state);
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -421,5 +473,34 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"));
         assert_eq!(std::fs::read(dir.join("sub/test.txt")).unwrap(), b"hello world");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_loopback_rejected_for_open_folder_and_send_peer() {
+        let (ptx, _) = broadcast::channel(4);
+        let state = WebState {
+            out_dir: std::env::temp_dir(),
+            web_port: 8080,
+            quic_port: 53319,
+            registry: PeerRegistry::new(),
+            progress_tx: ptx,
+            snippets: Arc::new(RwLock::new(Vec::new())),
+        };
+        let remote = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), 12345));
+        assert_eq!(
+            api_open_folder(ConnectInfo(remote), State(state.clone())).await,
+            StatusCode::FORBIDDEN
+        );
+        let res = api_send_peer(
+            ConnectInfo(remote),
+            State(state),
+            Json(SendPeerRequest {
+                peer_id: "p".into(),
+                path: "x".into(),
+                pin: "123-456".into(),
+            }),
+        )
+        .await;
+        assert!(matches!(res, Err((StatusCode::FORBIDDEN, _))));
     }
 }

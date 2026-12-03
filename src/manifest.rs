@@ -175,7 +175,17 @@ fn sanitize_segment(seg: &str) -> String {
         cleaned = format!("_{cleaned}");
     }
     if cleaned.len() > 240 {
-        cleaned.truncate(240);
+        let mut end = 240;
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+        while cleaned.ends_with('.') || cleaned.ends_with(' ') {
+            cleaned.pop();
+        }
+        if cleaned.is_empty() {
+            cleaned = "_".to_string();
+        }
     }
     cleaned
 }
@@ -247,6 +257,11 @@ pub fn build_manifest(inputs: &[PathBuf]) -> Result<TransferManifest> {
             let root_name = input
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
+                .or_else(|| {
+                    std::fs::canonicalize(input)
+                        .ok()
+                        .and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_string()))
+                })
                 .unwrap_or_else(|| "folder".to_string());
 
             let walker = WalkBuilder::new(input)
@@ -389,5 +404,14 @@ mod tests {
         let mut pseudo_random = vec![0u8; 128 * 1024];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut pseudo_random);
         assert!(adaptive_lz4_compress(&pseudo_random).is_none());
+    }
+
+    #[test]
+    fn sanitize_truncates_multibyte_utf8_without_panic() {
+        let long_emoji = format!("{}.txt", "🚀".repeat(100));
+        let safe = sanitize_rel_path(&long_emoji).unwrap();
+        let s = safe.to_string_lossy();
+        assert!(s.len() <= 240);
+        assert!(!s.is_empty());
     }
 }
