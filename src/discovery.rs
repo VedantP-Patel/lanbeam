@@ -365,7 +365,9 @@ fn create_multicast_listener() -> std::io::Result<UdpSocket> {
     sock.set_reuse_address(true)?;
     let addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT));
     sock.bind(&SockAddr::from(addr))?;
-    Ok(sock.into())
+    let std_sock: UdpSocket = sock.into();
+    crate::win_sys::disable_udp_connreset(&std_sock);
+    Ok(std_sock)
 }
 
 #[cfg(test)]

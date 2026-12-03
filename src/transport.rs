@@ -22,12 +22,21 @@ pub enum CongestionMode {
     Bbr,
 }
 
+pub const ALPN_V5: &[u8] = b"lanbeam/5";
 pub const ALPN_V4: &[u8] = b"lanbeam/4";
 pub const ALPN_V3: &[u8] = b"lanbeam/3";
 pub const ALPN_V2: &[u8] = b"lanbeam/2";
 pub const ALPN_V1: &[u8] = b"lanbeam/1";
 pub const ALPN_BENCH_V2: &[u8] = b"lanbeam/bench-v2";
 pub const ALPN_BENCH: &[u8] = b"lanbeam/bench-v1";
+
+/// Returns `true` if the QUIC connection negotiated `lanbeam/5` (striped + skip-identical resume).
+pub fn negotiated_v5(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol)
+        .is_some_and(|p| p == ALPN_V5)
+}
 
 /// Returns `true` if the QUIC connection negotiated the `lanbeam/4` on-demand striped protocol.
 pub fn negotiated_v4(conn: &Connection) -> bool {
@@ -129,7 +138,9 @@ pub fn create_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<UdpSock
         }
     }
     sock.bind(&SockAddr::from(bind_addr))?;
-    Ok(sock.into())
+    let std_sock: UdpSocket = sock.into();
+    crate::win_sys::disable_udp_connreset(&std_sock);
+    Ok(std_sock)
 }
 
 /// Prioritizes hardware-accelerated AES-128-GCM-SHA256 (10 rounds vs 14 in AES-256) for TLS 1.3 QUIC.
@@ -151,6 +162,7 @@ fn build_server_config(identity: &NodeIdentity, cc: CongestionMode) -> Result<Se
         .with_single_cert(vec![identity.cert_der.clone()], identity.private_key())
         .map_err(|e| LanBeamError::Protocol(format!("tls cert load: {e}")))?;
     tls_cfg.alpn_protocols = vec![
+        ALPN_V5.to_vec(),
         ALPN_V4.to_vec(),
         ALPN_V3.to_vec(),
         ALPN_V2.to_vec(),
@@ -327,6 +339,7 @@ pub async fn connect_to_peer(
         expected_fp,
         cc,
         vec![
+            ALPN_V5.to_vec(),
             ALPN_V4.to_vec(),
             ALPN_V3.to_vec(),
             ALPN_V2.to_vec(),
@@ -436,6 +449,7 @@ pub async fn connect_with_fallback(
         expected_fp,
         cc,
         vec![
+            ALPN_V5.to_vec(),
             ALPN_V4.to_vec(),
             ALPN_V3.to_vec(),
             ALPN_V2.to_vec(),

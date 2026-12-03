@@ -61,6 +61,9 @@ pub enum Commands {
         /// Number of parallel QUIC connections (auto: 6 for >=64 MiB, else 1)
         #[arg(long)]
         conns: Option<usize>,
+        /// Skip files that already exist identically on the receiver (matching size and mtime)
+        #[arg(long)]
+        skip_identical: bool,
     },
 
     /// Receive files over QUIC from a sender on the LAN / Direct Ethernet

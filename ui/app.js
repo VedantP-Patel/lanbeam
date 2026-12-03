@@ -23,11 +23,27 @@ const saveAllFolderBtn = document.getElementById('saveAllFolderBtn');
 const fileFilterInput = document.getElementById('fileFilterInput');
 const filesSummary = document.getElementById('filesSummary');
 
+const hostQuicCard = document.getElementById('hostQuicCard');
+const hostPeerSelect = document.getElementById('hostPeerSelect');
+const hostSendPath = document.getElementById('hostSendPath');
+const hostSendPin = document.getElementById('hostSendPin');
+const hostSkipIdentical = document.getElementById('hostSkipIdentical');
+const hostStartQuicBtn = document.getElementById('hostStartQuicBtn');
+const hostSendErr = document.getElementById('hostSendErr');
+const httpDropTitle = document.getElementById('httpDropTitle');
+const uploadTargetRow = document.getElementById('uploadTargetRow');
+const uploadTargetSelect = document.getElementById('uploadTargetSelect');
+const localLargeWarn = document.getElementById('localLargeWarn');
+const sendModalSkipRow = document.getElementById('sendModalSkipRow');
+const sendModalSkipIdentical = document.getElementById('sendModalSkipIdentical');
+
 let isLoopbackClient = false;
+let hostHostname = 'This PC';
 let activeUploadXhrs = new Set();
 let uploadCancelled = false;
 let activeSendPeer = null;
 let sendModalMode = 'send';
+let cachedPeers = [];
 let cachedSnippets = [];
 let cachedFiles = [];
 const peerPinCache = new Map();
@@ -42,6 +58,14 @@ saveAllFolderBtn.onclick = saveAllToPickedFolder;
 fileFilterInput.oninput = renderFilesList;
 document.getElementById('sendSnippetBtn').onclick = sendSnippet;
 document.getElementById('copyPinBtn').onclick = () => copyText(document.getElementById('pinValue').textContent, document.getElementById('copyPinBtn'));
+document.getElementById('hostBrowseFileBtn').onclick = () => pickHostPathInto('file', hostSendPath, hostSendErr);
+document.getElementById('hostBrowseFolderBtn').onclick = () => pickHostPathInto('folder', hostSendPath, hostSendErr);
+hostPeerSelect.onchange = () => {
+  const pid = hostPeerSelect.value;
+  if (pid && peerPinCache.has(pid)) hostSendPin.value = peerPinCache.get(pid);
+};
+uploadTargetSelect.onchange = updateDropTitleAndWarn;
+hostStartQuicBtn.onclick = startHeroQuicTransfer;
 
 cancelUploadBtn.onclick = () => {
   uploadCancelled = true;
@@ -97,17 +121,28 @@ async function uploadFileList(items) {
 
   const totalBytes = items.reduce((a, b) => a + b.file.size, 0);
   const maxSingleFile = items.reduce((m, b) => Math.max(m, b.file.size), 0);
-  progressLabel.textContent = `Checking destination space (${formatBytes(totalBytes)})...`;
+  const target = getSelectedUploadTarget();
+  const targetBase = target ? target.baseUrl : '';
+  const targetLabel = target ? `${target.hostname}` : hostHostname;
+  if (!target && isLoopbackClient && totalBytes >= 4 * 1024 * 1024 * 1024) {
+    localLargeWarn.textContent = `Note: Uploading ${formatBytes(totalBytes)} to This PC's own shared folder (${outDirValue.textContent || 'local disk'}). To transfer multi-GB folders to another PC, use Direct QUIC above or pick a peer in Destination.`;
+    localLargeWarn.classList.remove('hidden');
+  } else {
+    localLargeWarn.classList.add('hidden');
+  }
+  progressLabel.textContent = `Checking destination space on ${targetLabel} (${formatBytes(totalBytes)})...`;
   progressSpeed.textContent = '';
   progressBytes.textContent = '';
   progressFill.style.width = '0%';
 
   try {
-    const preflight = await fetch('/api/preflight-upload', {
+    const preflightOpts = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ total_bytes: totalBytes, max_single_file: maxSingleFile })
-    });
+    };
+    if (targetBase) preflightOpts.targetAddressSpace = 'local';
+    const preflight = await fetch(`${targetBase}/api/preflight-upload`, preflightOpts);
     if (!preflight.ok) {
       const errMsg = await preflight.text();
       cancelUploadBtn.classList.add('hidden');
@@ -162,7 +197,7 @@ async function uploadFileList(items) {
       const gbps = (current * 8 / 1e9) / sec;
       const etaSec = mbps > 0.01 ? Math.max(0, Math.round((totalBytes - current) / (current / sec))) : 0;
       progressFill.style.width = `${pct.toFixed(1)}%`;
-      progressSpeed.textContent = `${mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps) • ETA ${etaSec}s`;
+      progressSpeed.textContent = `${mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps) • ETA ${formatEta(etaSec)}`;
       progressBytes.textContent = `${formatBytes(current)} / ${formatBytes(totalBytes)} (${completedCount}/${items.length})`;
       if (label) progressLabel.textContent = label;
     };
@@ -174,17 +209,17 @@ async function uploadFileList(items) {
         if (idx >= tasks.length) break;
         const task = tasks[idx];
         if (task.kind === 'bundle') {
-          updateBar(`Uploading batch of ${task.filesCount} small file(s)...`);
+          updateBar(`Uploading batch of ${task.filesCount} small file(s) to ${targetLabel}...`);
           const blob = buildBundleBlob(task.batch);
           const payloadSize = blob.size || 1;
-          await uploadBlob('/api/upload-bundle', null, blob, loaded => {
+          await uploadBlob(`${targetBase}/api/upload-bundle`, null, blob, loaded => {
             perTaskLoaded[idx] = Math.min(task.bytes, Math.round((loaded / payloadSize) * task.bytes));
             updateBar();
           });
         } else {
           const { file, relPath } = task.item;
-          updateBar(`Uploading ${relPath}...`);
-          await uploadBlob('/api/upload-raw', relPath, file, loaded => {
+          updateBar(`Uploading ${relPath} to ${targetLabel}...`);
+          await uploadBlob(`${targetBase}/api/upload-raw`, relPath, file, loaded => {
             perTaskLoaded[idx] = Math.min(file.size, loaded);
             updateBar();
           });
@@ -197,10 +232,12 @@ async function uploadFileList(items) {
 
     cancelUploadBtn.classList.add('hidden');
     if (!uploadCancelled) {
-      progressLabel.textContent = `Uploaded ${items.length} item(s)`;
+      progressLabel.textContent = `Uploaded ${items.length} item(s) to ${targetLabel}`;
       progressFill.style.width = '100%';
-      loadFiles();
-      loadInfo();
+      if (!targetBase) {
+        loadFiles();
+        loadInfo();
+      }
     }
   } catch (err) {
     cancelUploadBtn.classList.add('hidden');
@@ -258,23 +295,56 @@ async function loadInfo() {
     fetch('/api/qr').then(r => r.text())
   ]);
   isLoopbackClient = Boolean(info.is_loopback_client);
+  hostHostname = info.hostname || 'This PC';
   if (info.pin) {
     document.getElementById('pinValue').textContent = info.pin;
     document.getElementById('pinBadge').classList.remove('hidden');
   }
   if (isLoopbackClient) {
+    hostQuicCard.classList.remove('hidden');
+    uploadTargetRow.classList.remove('hidden');
     document.getElementById('openFolderBtn').classList.remove('hidden');
     if (info.out_dir) {
       outDirValue.textContent = info.out_dir;
       outDirRow.classList.remove('hidden');
     }
+  } else {
+    hostQuicCard.classList.add('hidden');
+    uploadTargetRow.classList.add('hidden');
   }
+  updateDropTitleAndWarn();
   updateSpaceBadge(info.available_bytes, info.is_fat32);
   document.getElementById('qrContainer').innerHTML = qr;
   const nics = info.nics || [];
   document.getElementById('nicList').innerHTML = nics.length
     ? nics.map(n => `<div><span class="badge ${n.is_link_local ? 'badge-direct' : 'badge-lan'}">${n.is_link_local ? 'Direct Ethernet' : 'LAN'}</span> <code>http://${escapeHtml(n.ip)}:${info.web_port}</code></div>`).join('')
     : `<div><code>http://127.0.0.1:${info.web_port}</code></div>`;
+}
+
+function peerPreferredIp(p) {
+  return (p.link_local_ips && p.link_local_ips[0]) || (p.ips && p.ips[0]) || '';
+}
+
+function getSelectedUploadTarget() {
+  if (!isLoopbackClient || !uploadTargetSelect.value || uploadTargetSelect.value === 'self') return null;
+  const peer = cachedPeers.find(p => p.peer_id === uploadTargetSelect.value);
+  if (!peer || !peer.web_port) return null;
+  const ip = peerPreferredIp(peer);
+  if (!ip) return null;
+  return { peerId: peer.peer_id, hostname: peer.hostname, baseUrl: `http://${ip}:${peer.web_port}` };
+}
+
+function updateDropTitleAndWarn() {
+  if (!isLoopbackClient) {
+    httpDropTitle.textContent = `Send Files or Folders to ${hostHostname}`;
+    localLargeWarn.classList.add('hidden');
+    return;
+  }
+  const target = getSelectedUploadTarget();
+  httpDropTitle.textContent = target
+    ? `Send to ${target.hostname} (Browser HTTP)`
+    : 'Receive / Staging Dropbox (This PC)';
+  if (target) localLargeWarn.classList.add('hidden');
 }
 
 async function changeOutputFolder() {
@@ -316,6 +386,8 @@ async function changeOutputFolder() {
 
 async function loadPeers() {
   const peers = await fetch('/api/peers').then(r => r.json());
+  cachedPeers = peers;
+  updateHostPeerSelectors(peers);
   const box = document.getElementById('peersList');
   if (!peers.length) {
     box.innerHTML = '<div class="subtitle">No other LANBeam peers detected yet.</div>';
@@ -326,7 +398,7 @@ async function loadPeers() {
       ? '<span class="badge badge-direct">Direct Ethernet</span>'
       : '<span class="badge badge-lan">LAN</span>';
     const selfBadge = p.is_self_host ? ' <span class="badge badge-self">This PC</span>' : '';
-    const ip = (p.link_local_ips && p.link_local_ips[0]) || (p.ips && p.ips[0]) || '';
+    const ip = peerPreferredIp(p);
     const sendBtn = (isLoopbackClient && p.quic_port > 0 && !p.is_self_host)
       ? `<button class="btn btn-small send-peer-btn" type="button" data-peer-id="${escapeHtml(p.peer_id)}" data-hostname="${escapeHtml(p.hostname)}" data-route="${escapeHtml(ip)}:${p.quic_port}" data-direct="${p.has_direct_ethernet}">Send (QUIC)</button><button class="btn btn-small bench-peer-btn" type="button" data-peer-id="${escapeHtml(p.peer_id)}" data-hostname="${escapeHtml(p.hostname)}" data-route="${escapeHtml(ip)}:${p.quic_port}" data-direct="${p.has_direct_ethernet}">Test Speed</button>`
       : '';
@@ -335,6 +407,47 @@ async function loadPeers() {
       : '';
     return `<div class="list-item"><div><strong>${escapeHtml(p.hostname)}</strong> ${badge}${selfBadge}<div class="subtitle"><code>${escapeHtml(ip)}:${p.quic_port}</code></div></div><div class="btn-row" style="margin-top:0">${sendBtn}${openBtn}</div></div>`;
   }).join('');
+}
+
+function updateHostPeerSelectors(peers) {
+  if (!isLoopbackClient) return;
+  const external = peers.filter(p => !p.is_self_host && p.quic_port > 0);
+  external.sort((a, b) => (b.has_direct_ethernet ? 1 : 0) - (a.has_direct_ethernet ? 1 : 0));
+
+  const prevQuic = hostPeerSelect.value;
+  if (!external.length) {
+    hostPeerSelect.innerHTML = '<option value="">No other LANBeam peer detected yet</option>';
+    hostStartQuicBtn.disabled = true;
+  } else {
+    hostPeerSelect.innerHTML = external.map(p => {
+      const ip = peerPreferredIp(p);
+      const kind = p.has_direct_ethernet ? 'Direct Ethernet' : 'LAN';
+      return `<option value="${escapeHtml(p.peer_id)}">${escapeHtml(p.hostname)} (${escapeHtml(ip)}:${p.quic_port} • ${kind})</option>`;
+    }).join('');
+    if (prevQuic && external.some(p => p.peer_id === prevQuic)) {
+      hostPeerSelect.value = prevQuic;
+    } else {
+      hostPeerSelect.value = external[0].peer_id;
+    }
+    if (!hostSendPin.value && peerPinCache.has(hostPeerSelect.value)) {
+      hostSendPin.value = peerPinCache.get(hostPeerSelect.value);
+    }
+    hostStartQuicBtn.disabled = false;
+  }
+
+  const prevTarget = uploadTargetSelect.value || 'self';
+  const targetOpts = [`<option value="self">This PC's Shared Folder (${escapeHtml(hostHostname)})</option>`];
+  for (const p of peers.filter(p => !p.is_self_host && p.web_port > 0 && peerPreferredIp(p))) {
+    const ip = peerPreferredIp(p);
+    targetOpts.push(`<option value="${escapeHtml(p.peer_id)}">${escapeHtml(p.hostname)} (${escapeHtml(ip)}:${p.web_port})</option>`);
+  }
+  uploadTargetSelect.innerHTML = targetOpts.join('');
+  if ([...uploadTargetSelect.options].some(o => o.value === prevTarget)) {
+    uploadTargetSelect.value = prevTarget;
+  } else {
+    uploadTargetSelect.value = 'self';
+  }
+  updateDropTitleAndWarn();
 }
 
 document.getElementById('peersList').addEventListener('click', e => {
@@ -370,12 +483,14 @@ function openPeerModal(mode, peer) {
   if (mode === 'bench') {
     sendModalTitle.textContent = `Test QUIC Speed with ${peer.hostname}`;
     sendPathField.classList.add('hidden');
+    sendModalSkipRow.classList.add('hidden');
     confirmSendBtn.textContent = 'Run 128 MiB Speed Test';
     sendModal.classList.remove('hidden');
     sendPinInput.focus();
   } else {
     sendModalTitle.textContent = `Send via QUIC to ${peer.hostname}`;
     sendPathField.classList.remove('hidden');
+    sendModalSkipRow.classList.remove('hidden');
     confirmSendBtn.textContent = 'Start QUIC Transfer';
     sendModal.classList.remove('hidden');
     sendPathInput.focus();
@@ -399,11 +514,11 @@ document.addEventListener('keydown', e => {
     }
   });
 });
-document.getElementById('browseFileBtn').onclick = () => pickHostPath('file');
-document.getElementById('browseFolderBtn').onclick = () => pickHostPath('folder');
+document.getElementById('browseFileBtn').onclick = () => pickHostPathInto('file', sendPathInput, sendModalErr);
+document.getElementById('browseFolderBtn').onclick = () => pickHostPathInto('folder', sendPathInput, sendModalErr);
 
-async function pickHostPath(kind) {
-  sendModalErr.classList.add('hidden');
+async function pickHostPathInto(kind, inputEl, errEl) {
+  errEl.classList.add('hidden');
   const res = await fetch('/api/pick-path', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -411,7 +526,50 @@ async function pickHostPath(kind) {
   });
   if (res.ok) {
     const data = await res.json();
-    if (data.path) sendPathInput.value = data.path;
+    if (data.path) inputEl.value = data.path;
+  }
+}
+
+async function startHeroQuicTransfer() {
+  const peerId = hostPeerSelect.value;
+  const pathStr = hostSendPath.value.trim();
+  const pin = hostSendPin.value.trim();
+  const skipIdentical = Boolean(hostSkipIdentical.checked);
+  if (!peerId) {
+    hostSendErr.textContent = 'Waiting for another LANBeam peer to appear on LAN or Direct Ethernet.';
+    hostSendErr.classList.remove('hidden');
+    return;
+  }
+  if (!pathStr || !pin) {
+    hostSendErr.textContent = 'Please select a file or folder path and enter the receiver pairing PIN.';
+    hostSendErr.classList.remove('hidden');
+    return;
+  }
+  peerPinCache.set(peerId, pin);
+  hostSendErr.classList.add('hidden');
+  const peer = cachedPeers.find(p => p.peer_id === peerId);
+  const label = peer ? peer.hostname : peerId;
+  progressBox.classList.remove('hidden');
+  cancelUploadBtn.classList.add('hidden');
+  progressFill.style.background = '';
+  progressFill.style.width = '2%';
+  progressSpeed.textContent = 'Indexing files...';
+  progressBytes.textContent = '';
+  progressLabel.textContent = `Preparing Direct QUIC transfer to ${label}...`;
+
+  const res = await fetch('/api/send-peer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ peer_id: peerId, path: pathStr, pin, skip_identical: skipIdentical })
+  });
+  if (!res.ok) {
+    const msg = await res.text();
+    hostSendErr.textContent = msg;
+    hostSendErr.classList.remove('hidden');
+    progressFill.style.background = '#ef4444';
+    progressFill.style.width = '100%';
+    progressLabel.textContent = `Error: ${msg}`;
+    progressSpeed.textContent = '';
   }
 }
 
@@ -466,7 +624,12 @@ confirmSendBtn.onclick = async () => {
   const res = await fetch('/api/send-peer', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ peer_id: activeSendPeer.peerId, path: pathStr, pin })
+    body: JSON.stringify({
+      peer_id: activeSendPeer.peerId,
+      path: pathStr,
+      pin,
+      skip_identical: Boolean(sendModalSkipIdentical.checked)
+    })
   });
   if (!res.ok) {
     const msg = await res.text();
@@ -494,8 +657,12 @@ function connectWs() {
       progressFill.style.background = '';
       const pct = p.total_bytes ? Math.min(100, (p.bytes_done / p.total_bytes) * 100) : 0;
       const gbps = (p.speed_mbps * 8) / 1000;
+      const bytesPerSec = p.speed_mbps * 1024 * 1024;
+      const etaText = (!p.finished && bytesPerSec > 10240 && p.total_bytes > p.bytes_done)
+        ? ` • ETA ${formatEta(Math.round((p.total_bytes - p.bytes_done) / bytesPerSec))}`
+        : '';
       progressFill.style.width = `${pct.toFixed(1)}%`;
-      progressSpeed.textContent = `${p.speed_mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps)`;
+      progressSpeed.textContent = `${p.speed_mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps)${etaText}`;
       progressBytes.textContent = `${formatBytes(p.bytes_done)} / ${formatBytes(p.total_bytes)}`;
       progressLabel.textContent = p.finished
         ? (p.direction === 'bench' ? 'Benchmark complete!' : 'Transfer Complete!')
@@ -668,6 +835,16 @@ function fallbackCopy(text, onDone) {
   try { document.execCommand('copy'); } catch {}
   document.body.removeChild(ta);
   onDone();
+}
+
+function formatEta(totalSec) {
+  const s = Math.max(0, Math.floor(totalSec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(rem).padStart(2, '0')}s`;
+  if (m > 0) return `${m}m ${String(rem).padStart(2, '0')}s`;
+  return `${rem}s`;
 }
 
 function formatBytes(b) {

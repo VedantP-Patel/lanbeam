@@ -56,9 +56,40 @@ h2 { margin: 0 0 12px 0; font-size: 1.05rem; color: var(--text); }
 .btn-small:hover { background: #293548; }
 .btn-danger { border-color: rgba(239,68,68,0.45); color: #fca5a5; }
 .progress-box { margin-top: 14px; }
+.progress-card { border-color: #2b3b57; }
 .hidden { display: none !important; }
-.progress-meta { display: flex; justify-content: space-between; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; gap: 8px; }
-.progress-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; min-height: 24px; }
+.progress-meta { display: flex; justify-content: space-between; align-items: flex-start; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; gap: 12px; flex-wrap: wrap; }
+.progress-meta span { overflow-wrap: anywhere; word-break: break-word; }
+.progress-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; min-height: 24px; gap: 8px; flex-wrap: wrap; }
+.host-quic-card { border-color: rgba(16,185,129,0.4); background: linear-gradient(180deg, rgba(16,185,129,0.06), rgba(19,26,38,1) 55%); }
+.host-quic-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; align-items: start; }
+.select-input {
+  width: 100%;
+  background: #0f1520;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 0.9rem;
+}
+.checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 0.84rem; color: var(--muted); cursor: pointer; margin-top: 6px; user-select: none; }
+.checkbox-row input { width: 15px; height: 15px; accent-color: var(--green); }
+.target-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.target-row label { font-size: 0.84rem; color: var(--muted); white-space: nowrap; }
+.target-row .select-input { flex: 1; min-width: 190px; }
+.warn-banner {
+  background: rgba(245,158,11,0.14);
+  border: 1px solid rgba(245,158,11,0.45);
+  color: #fde68a;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 0.82rem;
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+}
+.error-text { color: #fca5a5; font-size: 0.85rem; margin-top: 8px; margin-bottom: 4px; overflow-wrap: anywhere; word-break: break-word; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .progress-track { height: 10px; background: #1e293b; border-radius: 99px; overflow: hidden; }
 .progress-fill { height: 100%; background: var(--green); transition: width 0.12s; }
 .connect-flex { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }

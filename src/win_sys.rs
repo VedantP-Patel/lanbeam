@@ -100,6 +100,51 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[cfg(windows)]
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    fn WSAIoctl(
+        s: usize,
+        dwIoControlCode: u32,
+        lpvInBuffer: *const std::ffi::c_void,
+        cbInBuffer: u32,
+        lpvOutBuffer: *mut std::ffi::c_void,
+        cbOutBuffer: u32,
+        lpcbBytesReturned: *mut u32,
+        lpOverlapped: *mut std::ffi::c_void,
+        lpCompletionRoutine: *const std::ffi::c_void,
+    ) -> i32;
+}
+
+/// Disables Winsock `SIO_UDP_CONNRESET` (WSAECONNRESET 10054) on Windows UDP sockets so
+/// ICMP Port Unreachable responses from closed peers do not disrupt live QUIC/discovery sockets.
+pub fn disable_udp_connreset(socket: &std::net::UdpSocket) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const SIO_UDP_CONNRESET: u32 = 2550136844u32;
+        let enable: u32 = 0;
+        let mut bytes_returned: u32 = 0;
+        unsafe {
+            let _ = WSAIoctl(
+                socket.as_raw_socket() as usize,
+                SIO_UDP_CONNRESET,
+                &enable as *const u32 as *const std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = socket;
+    }
+}
+
 /// Preallocates contiguous NTFS clusters via `FileAllocationInfo` (class 5) while keeping `EOF = VDL = 0`,
 /// preventing fragmentation and synchronous NTFS zero-fill pauses on sequential writes.
 pub fn preallocate_file_clusters(file: &std::fs::File, size: u64) -> std::io::Result<()> {
@@ -146,7 +191,7 @@ pub fn apply_mtime_on_handle(file: &std::fs::File, mtime_secs: i64) {
 pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let from_ext = to_extended_path(from);
     let to_ext = to_extended_path(to);
-    let delays_ms = [20, 50, 100, 200, 500];
+    let delays_ms = [50, 100, 250, 500, 1000, 1500];
     let mut last_err = None;
     for (idx, delay) in std::iter::once(&0).chain(delays_ms.iter()).enumerate() {
         if idx > 0 {

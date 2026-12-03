@@ -28,7 +28,7 @@ use crate::transfer::{
 };
 use crate::transport::{
     ALPN_BENCH, ALPN_BENCH_V2, CongestionMode, connect_with_alpn_fallback, connect_with_fallback,
-    infer_local_bind_ip, negotiated_v2, negotiated_v3, negotiated_v4, start_quic_servers,
+    infer_local_bind_ip, negotiated_v2, negotiated_v3, negotiated_v4, negotiated_v5, start_quic_servers,
 };
 use crate::web::{WebState, bind_web_listener, build_router};
 use crate::win_sys::load_saved_out_dir;
@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
             )
         {
             let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
-            return run_send(paths, None, 53319, None, 16, false, CongestionMode::Cubic, None)
+            return run_send(paths, None, 53319, None, 16, false, CongestionMode::Cubic, None, false)
                 .await;
         }
     }
@@ -66,7 +66,8 @@ async fn main() -> anyhow::Result<()> {
             no_compress,
             cc,
             conns,
-        }) => run_send(paths, to, port, pin, streams, no_compress, cc, conns).await,
+            skip_identical,
+        }) => run_send(paths, to, port, pin, streams, no_compress, cc, conns, skip_identical).await,
         Some(Commands::Receive {
             out,
             port,
@@ -93,10 +94,40 @@ async fn main() -> anyhow::Result<()> {
             conns,
         }) => run_bench(to, port, mb, pin, streams, cc, conns).await,
         None => {
+            // Double-click single-instance guard: if primary LANBeam Web UI is already serving on
+            // 127.0.0.1:8080, focus/open a browser tab to it and exit instead of spawning duplicate ports.
+            if is_lanbeam_web_running(8080).await {
+                let _ = open::that("http://127.0.0.1:8080");
+                println!("LANBeam is already running at http://127.0.0.1:8080 — opened existing session.");
+                return Ok(());
+            }
             // Double-click friendly default: start Web UI + QUIC receiver and open browser
             run_web(8080, 53319, None, None, true, CongestionMode::Cubic).await
         }
     }
+}
+
+async fn is_lanbeam_web_running(port: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_millis(350), async {
+        let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+            return false;
+        };
+        let req = format!(
+            "GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).await.is_err() {
+            return false;
+        }
+        let mut buf = Vec::with_capacity(2048);
+        if (&mut stream).take(4096).read_to_end(&mut buf).await.is_err() {
+            return false;
+        }
+        let resp = String::from_utf8_lossy(&buf);
+        resp.contains("200 OK") && resp.contains("\"quic_port\"")
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -109,6 +140,7 @@ async fn run_send(
     no_compress: bool,
     cc: CongestionMode,
     conns: Option<usize>,
+    skip_identical: bool,
 ) -> anyhow::Result<()> {
     let manifest = build_manifest(&paths)?;
     let total_files = manifest.large_files.len() + manifest.small_files.len();
@@ -215,7 +247,13 @@ async fn run_send(
         .unwrap_or(if manifest.total_bytes >= 64 * 1024 * 1024 { 6 } else { 1 })
         .clamp(1, 8);
     let transfer_start = Instant::now();
-    let proto_label = if negotiated_v4(&conn) {
+    let proto_label = if negotiated_v5(&conn) {
+        if effective_conns > 1 {
+            format!("lanbeam/5 ({effective_conns} conns)")
+        } else {
+            "lanbeam/5".to_string()
+        }
+    } else if negotiated_v4(&conn) {
         if effective_conns > 1 {
             format!("lanbeam/4 ({effective_conns} conns)")
         } else {
@@ -241,6 +279,7 @@ async fn run_send(
             expected_fp,
             cc,
             conns: effective_conns,
+            skip_identical,
         }),
         &manifest,
         &pin_str,
@@ -363,6 +402,7 @@ async fn run_bench(
             expected_fp,
             cc,
             conns: conns.clamp(1, 8),
+            skip_identical: false,
         }),
         mb,
         streams,

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.1
+### Protocol, WinSock & 200+ GB Resilience
+- **`lanbeam/5` ALPN & Skip-Identical Resume**: Framed `(requested_conns: u8, skip_identical: bool)` after `manifest` (retaining `lanbeam/4..1` compatibility). When resuming an interrupted 200+ GB folder with `ConflictPolicy::Rename`, identical files already present at the destination (`size` + `mtime_secs`) are skipped without creating `(1)` duplicates or re-reading them.
+- **WinSock `SIO_UDP_CONNRESET = FALSE` (`0x9800_000C`) Suppression**: Disabled Windows `WSAECONNRESET` (10054) ICMP Port Unreachable poisoning on both QUIC sockets (`create_tuned_udp_socket`) and discovery multicast sockets (`create_multicast_listener`), preventing transient peer restarts from starving high-speed QUIC endpoints.
+- **Resource & Defender Resilience**: Immediately cleared cached sender `ReadHandlePool` file descriptors as soon as each file finishes reading chunks (`remaining_reads`), extended `rename_with_retry` Windows Defender AV backoff to `3.4s` (`[50, 100, 250, 500, 1000, 1500]` ms), and replaced unreadable raw-byte disk-space errors with human-readable GiB/MiB totals and deficit messages (`format_human_bytes`).
+- **Double-Click Single-Instance Guard**: Launching `lanbeam.exe` with no arguments probes `127.0.0.1:8080/api/info` first and opens the existing session instead of spawning duplicate `8081/53320` instances.
+
+### Web UI, Picker & Private Network Access
+- **Role-Aware Host vs Remote UI**: On `127.0.0.1`, promoted a dedicated **Send Files or Folder to a Peer (Direct QUIC)** card at the top with inline peer selection, native Browse Folder/File buttons, PIN input, skip-identical resume toggle, async `spawn_blocking` manifest building, and live QUIC ETA (`hh:mm:ss`). On remote browsers, titled the dropzone **Send Files or Folders to `<hostname>`**.
+- **HTTP Target Selector & Chrome PNA CORS**: Added a **Destination** selector (`This PC's Shared Folder` vs discovered peers) + `>= 4 GiB` local-staging warning on the HTTP dropbox, paired with scoped `Access-Control-Allow-Private-Network: true` + `Access-Control-Allow-Origin: *` middleware strictly on `/api/info`, `/api/preflight-upload`, `/api/upload-raw`, and `/api/upload-bundle`.
+- **Modern Windows Explorer Folder Picker**: Replaced legacy WinForms `FolderBrowserDialog` in `POST /api/pick-path` with Win32 COM `IFileOpenDialog` (`FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST`) and retained `FolderBrowserDialog` as an automatic fallback.
+
 ## v0.5.0
 ### Speed & Protocol Breakthroughs
 - **TLS 1.3 AES-128-GCM Cipher Prioritization**: Configured custom `rustls` `CryptoProvider` ordering `TLS13_AES_128_GCM_SHA256` ahead of AES-256-GCM to save 4 AES rounds per QUIC packet.

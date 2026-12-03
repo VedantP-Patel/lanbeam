@@ -21,9 +21,9 @@ use crate::manifest::{
     adaptive_lz4_compress, sanitize_rel_path,
 };
 use crate::transport::{
-    ALPN_BENCH_V2, ALPN_V3, ALPN_V4, CongestionMode, ExtraQuicEndpoints, bind_extra_quic_endpoints,
-    connect_to_peer_with_alpn, negotiated_bench, negotiated_bench_v2, negotiated_v2,
-    negotiated_v3, negotiated_v4,
+    ALPN_BENCH_V2, ALPN_V3, ALPN_V4, ALPN_V5, CongestionMode, ExtraQuicEndpoints,
+    bind_extra_quic_endpoints, connect_to_peer_with_alpn, negotiated_bench, negotiated_bench_v2,
+    negotiated_v2, negotiated_v3, negotiated_v4, negotiated_v5,
 };
 use crate::win_sys::{
     TransferPowerAndTimerGuard, apply_mtime_on_handle, check_disk_limits, open_sequential_read,
@@ -63,7 +63,7 @@ fn fast_blake3(data: &[u8]) -> [u8; 32] {
     fast_blake3_ctx(data, false)
 }
 
-/// Parameters for dialing secondary QUIC striping connections (`lanbeam/3` or `lanbeam/bench-v2`).
+/// Parameters for dialing secondary QUIC striping connections (`lanbeam/5`, `lanbeam/4`, `lanbeam/3`, or `lanbeam/bench-v2`).
 #[derive(Clone, Debug)]
 pub struct StripeTarget {
     pub peer_ip: Ipv4Addr,
@@ -72,6 +72,7 @@ pub struct StripeTarget {
     pub expected_fp: Option<[u8; 32]>,
     pub cc: CongestionMode,
     pub conns: usize,
+    pub skip_identical: bool,
 }
 
 /// Optional configuration allowing the receiver to bind ephemeral extra UDP sockets for `lanbeam/3`.
@@ -656,10 +657,12 @@ pub async fn send_batch_striped(
         .await
         .map_err(|e| LanBeamError::Protocol(format!("open control stream: {e}")))?;
 
+    let is_v5 = negotiated_v5(conn);
     let is_v4 = negotiated_v4(conn);
     let is_v3 = negotiated_v3(conn);
-    let is_striped_proto = is_v4 || is_v3;
+    let is_striped_proto = is_v5 || is_v4 || is_v3;
     let requested_conns: u8 = stripe.as_ref().map_or(1, |t| t.conns.clamp(1, 8) as u8);
+    let skip_identical: bool = stripe.as_ref().is_some_and(|t| t.skip_identical);
 
     let pake = PakeSender::start(pin);
     write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
@@ -667,7 +670,9 @@ pub async fn send_batch_striped(
     let confirm_tag = pake.finish(&peer_pake_msg)?;
     write_framed(&mut ctrl_send, &confirm_tag).await?;
     write_framed(&mut ctrl_send, manifest).await?;
-    if is_v4 {
+    if is_v5 {
+        write_framed(&mut ctrl_send, &(requested_conns, skip_identical)).await?;
+    } else if is_v4 {
         write_framed(&mut ctrl_send, &requested_conns).await?;
     }
 
@@ -688,7 +693,13 @@ pub async fn send_batch_striped(
         if let Some(target) = stripe.as_ref()
             && target.conns > 1
         {
-            let alpn = if is_v4 { ALPN_V4.to_vec() } else { ALPN_V3.to_vec() };
+            let alpn = if is_v5 {
+                ALPN_V5.to_vec()
+            } else if is_v4 {
+                ALPN_V4.to_vec()
+            } else {
+                ALPN_V3.to_vec()
+            };
             let (eps, joined) = connect_secondary_connections(target, &stripe_info, alpn).await;
             for c in &joined {
                 conns.push(c.clone());
@@ -775,11 +786,13 @@ async fn send_batch_v2(
     let mut large_chunks: Vec<(usize, u32)> = Vec::new();
     let mut read_pools: Vec<Arc<ReadHandlePool>> = Vec::with_capacity(manifest.large_files.len());
     let mut incomp_streaks: Vec<AtomicU8> = Vec::with_capacity(manifest.large_files.len());
+    let mut remaining_reads: Vec<AtomicU32> = Vec::with_capacity(manifest.large_files.len());
 
     for (fidx, file) in manifest.large_files.iter().enumerate() {
         read_pools.push(Arc::new(ReadHandlePool::new(file.source_path.clone())));
         incomp_streaks.push(AtomicU8::new(0));
         if acceptance.skip_files.contains(&file.id) || file.size == 0 {
+            remaining_reads.push(AtomicU32::new(0));
             bytes_done.fetch_add(file.size, Ordering::Relaxed);
             continue;
         }
@@ -788,6 +801,7 @@ async fn send_batch_v2(
             .get(&file.id)
             .cloned()
             .unwrap_or_default();
+        let mut todo_count = 0u32;
         for chunk_idx in 0..file.total_chunks() {
             if done_chunks.contains(&chunk_idx) {
                 let offset = chunk_idx as u64 * file.chunk_size as u64;
@@ -795,8 +809,10 @@ async fn send_batch_v2(
                 bytes_done.fetch_add(len, Ordering::Relaxed);
             } else {
                 large_chunks.push((fidx, chunk_idx));
+                todo_count += 1;
             }
         }
+        remaining_reads.push(AtomicU32::new(todo_count));
     }
 
     let mut bundles: Vec<Vec<FileMeta>> = Vec::new();
@@ -831,6 +847,7 @@ async fn send_batch_v2(
     let large_chunks = Arc::new(large_chunks);
     let read_pools = Arc::new(read_pools);
     let incomp_streaks = Arc::new(incomp_streaks);
+    let remaining_reads = Arc::new(remaining_reads);
     let bundles = Arc::new(bundles);
     let chunk_cursor = Arc::new(AtomicUsize::new(0));
     let bundle_cursor = Arc::new(AtomicUsize::new(0));
@@ -843,6 +860,7 @@ async fn send_batch_v2(
         let chunks_c = large_chunks.clone();
         let rpools_c = read_pools.clone();
         let streaks_c = incomp_streaks.clone();
+        let rreads_c = remaining_reads.clone();
         let bundles_c = bundles.clone();
         let c_cur = chunk_cursor.clone();
         let b_cur = bundle_cursor.clone();
@@ -872,6 +890,7 @@ async fn send_batch_v2(
                     let (fidx, chunk_idx) = chunks_c[idx];
                     let file_c = files_c[fidx].clone();
                     let rpool_c = rpools_c[fidx].clone();
+                    let rreads_f = rreads_c.clone();
                     let offset = chunk_idx as u64 * file_c.chunk_size as u64;
                     let raw_len = (file_c.size - offset).min(file_c.chunk_size as u64) as usize;
 
@@ -888,6 +907,11 @@ async fn send_batch_v2(
                     let (raw_read, chunk_hash, maybe_comp) = tokio::task::spawn_blocking(
                         move || -> std::io::Result<PreparedChunk> {
                             rpool_c.read_at(offset, &mut raw[..raw_len])?;
+                            // Immediately release cached source file handles once this file's last chunk is read,
+                            // preventing thousands of open ReadHandlePool descriptors on huge multi-file folders.
+                            if rreads_f[fidx].fetch_sub(1, Ordering::AcqRel) == 1 {
+                                rpool_c.handles.lock().unwrap().clear();
+                            }
                             let hash = fast_blake3_ctx(&raw[..raw_len], allow_rayon_hash);
                             let comp = if try_compress {
                                 adaptive_lz4_compress(&raw[..raw_len])
@@ -1615,9 +1639,10 @@ pub async fn receive_connection_with_sessions(
 ) -> Result<ReceiveOutcome> {
     let _guard = TransferPowerAndTimerGuard::acquire();
     let start_time = Instant::now();
+    let is_v5 = negotiated_v5(&conn);
     let is_v4 = negotiated_v4(&conn);
     let is_v3 = negotiated_v3(&conn);
-    let is_striped_proto = is_v4 || is_v3;
+    let is_striped_proto = is_v5 || is_v4 || is_v3;
     let is_pipelined = is_striped_proto || negotiated_v2(&conn);
     let is_bench = negotiated_bench(&conn);
 
@@ -1675,12 +1700,14 @@ pub async fn receive_connection_with_sessions(
     }
 
     let manifest: TransferManifest = read_framed(&mut ctrl_recv, 32 * 1024 * 1024).await?;
-    let requested_conns: u8 = if is_v4 {
-        read_framed(&mut ctrl_recv, 16).await?
+    let (requested_conns, skip_identical): (u8, bool) = if is_v5 {
+        read_framed(&mut ctrl_recv, 32).await?
+    } else if is_v4 {
+        (read_framed(&mut ctrl_recv, 16).await?, false)
     } else if is_v3 {
-        4
+        (4, false)
     } else {
-        1
+        (1, false)
     };
 
     let out_dir_owned = out_dir.to_path_buf();
@@ -1695,8 +1722,23 @@ pub async fn receive_connection_with_sessions(
         let mut planned: Vec<(FileMeta, PathBuf)> = Vec::new();
         for f in manifest.large_files.iter().chain(manifest.small_files.iter()) {
             let safe_rel = sanitize_rel_path(&f.rel_path)?;
+            let orig_path = out_dir_owned.join(&safe_rel);
+            if skip_identical
+                && f.mtime_secs > 0
+                && let Ok(meta) = std::fs::metadata(to_extended_path(&orig_path))
+                && meta.is_file()
+                && meta.len() == f.size
+                && let Ok(mod_time) = meta.modified()
+                && let Ok(dur) = mod_time.duration_since(std::time::UNIX_EPOCH)
+                && dur.as_secs() == f.mtime_secs as u64
+            {
+                skip_files.insert(f.id);
+                resolved_paths.insert(f.id, orig_path.to_string_lossy().to_string());
+                resumed_bytes = resumed_bytes.saturating_add(f.size);
+                continue;
+            }
             let final_path =
-                resolve_conflict_path(&out_dir_owned.join(&safe_rel), conflict_policy, &mut skip_files, f.id)?;
+                resolve_conflict_path(&orig_path, conflict_policy, &mut skip_files, f.id)?;
             resolved_paths.insert(f.id, final_path.to_string_lossy().to_string());
             if skip_files.contains(&f.id) {
                 resumed_bytes += f.size;
@@ -1873,8 +1915,8 @@ pub async fn receive_connection_with_sessions(
     };
     write_framed(&mut ctrl_send, &acceptance).await?;
 
-    let register_stripe = is_v3 || (is_v4 && requested_conns > 1);
-    let extra_ports_count = if is_v4 {
+    let register_stripe = is_v3 || ((is_v5 || is_v4) && requested_conns > 1);
+    let extra_ports_count = if is_v5 || is_v4 {
         requested_conns.saturating_sub(1).min(7) as usize
     } else if is_v3 {
         3
@@ -3010,7 +3052,9 @@ mod tests {
         let tag = pake.finish(&peer_msg).unwrap();
         write_framed(&mut ctrl_send, &tag).await.unwrap();
         write_framed(&mut ctrl_send, &manifest).await.unwrap();
-        if negotiated_v4(&conn) {
+        if negotiated_v5(&conn) {
+            write_framed(&mut ctrl_send, &(1u8, false)).await.unwrap();
+        } else if negotiated_v4(&conn) {
             write_framed(&mut ctrl_send, &1u8).await.unwrap();
         }
         let _acc: ReceiverAcceptance = read_framed(&mut ctrl_recv, 1024 * 1024).await.unwrap();
@@ -3022,7 +3066,7 @@ mod tests {
         bad_hdr[5..9].copy_from_slice(&0u32.to_be_bytes());
         bad_hdr[42..46].copy_from_slice(&(u32::MAX).to_be_bytes());
         data_send.write_all(&bad_hdr).await.unwrap();
-        if negotiated_v4(&conn) || negotiated_v3(&conn) || negotiated_v2(&conn) {
+        if negotiated_v5(&conn) || negotiated_v4(&conn) || negotiated_v3(&conn) || negotiated_v2(&conn) {
             let mut ack = [1u8; 10];
             let _ = data_recv.read_exact(&mut ack).await;
             assert_eq!(ack[9], 0);
@@ -3184,6 +3228,7 @@ mod tests {
             expected_fp: Some(id.fingerprint),
             cc: CongestionMode::Cubic,
             conns: 4,
+            skip_identical: false,
         };
 
         let (send_res, recv_res) = tokio::join!(
@@ -3317,12 +3362,13 @@ mod tests {
         });
 
         let manifest = build_manifest(std::slice::from_ref(&src_dir)).unwrap();
-        let (ep, conn) = crate::transport::connect_to_peer(
+        let (ep, conn) = crate::transport::connect_to_peer_with_alpn(
             Ipv4Addr::LOCALHOST,
             port,
             Some(Ipv4Addr::LOCALHOST),
             Some(id.fingerprint),
             CongestionMode::Cubic,
+            vec![ALPN_V4.to_vec()],
         )
         .await
         .unwrap();
@@ -3335,6 +3381,7 @@ mod tests {
             expected_fp: Some(id.fingerprint),
             cc: CongestionMode::Cubic,
             conns: 6,
+            skip_identical: false,
         };
 
         let (send_res, recv_res) = tokio::join!(
@@ -3351,6 +3398,164 @@ mod tests {
                 format!("multi-{i}")
             );
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lanbeam_v5_skip_identical_resume_avoids_duplicate_renames() {
+        let id = Arc::new(NodeIdentity::generate().unwrap());
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "246-810";
+
+        let base = std::env::temp_dir().join("lanbeam_v5_skip_identical_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let big: Vec<u8> = (0..(5 * 1024 * 1024))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        std::fs::write(src_dir.join("existing.bin"), &big).unwrap();
+        std::fs::write(src_dir.join("new_only.bin"), b"brand-new-payload").unwrap();
+
+        // First transfer writes existing.bin only under Rename policy
+        let first_manifest =
+            build_manifest(std::slice::from_ref(&src_dir.join("existing.bin"))).unwrap();
+        let sessions1 = SessionRegistry::new();
+        let stripe_cfg = ReceiverStripeConfig {
+            identity: id.clone(),
+            cc: CongestionMode::Cubic,
+        };
+        let dst1 = dst_dir.clone();
+        let sc1 = stripe_cfg.clone();
+        let recv1 = tokio::spawn(async move {
+            while let Some(conn) = rx.recv().await {
+                let outcome = receive_connection_with_sessions(
+                    conn,
+                    &dst1,
+                    pin,
+                    ConflictPolicy::Rename,
+                    None,
+                    sessions1.clone(),
+                    Some(sc1.clone()),
+                )
+                .await
+                .unwrap();
+                if matches!(outcome, ReceiveOutcome::Completed(_)) {
+                    break;
+                }
+            }
+            rx
+        });
+        let (ep1, conn1) = crate::transport::connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+        assert!(negotiated_v5(&conn1));
+        send_batch_striped(
+            &conn1,
+            Some(StripeTarget {
+                peer_ip: Ipv4Addr::LOCALHOST,
+                local_bind_ip: Some(Ipv4Addr::LOCALHOST),
+                primary_port: port,
+                expected_fp: Some(id.fingerprint),
+                cc: CongestionMode::Cubic,
+                conns: 2,
+                skip_identical: true,
+            }),
+            &first_manifest,
+            pin,
+            4,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        ep1.wait_idle().await;
+        let mut rx = recv1.await.unwrap();
+
+        // Now send the whole folder with existing.bin already present (inside dst_dir/src vs root: copy to dst_dir/src too? Wait: first was existing.bin at dst_dir/existing.bin; let's verify both or check dst_dir/src).
+        // Put identical existing.bin at dst_dir/src/existing.bin via src_dir manifest so paths match!
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        std::fs::create_dir_all(dst_dir.join("src")).unwrap();
+        std::fs::copy(src_dir.join("existing.bin"), dst_dir.join("src/existing.bin")).unwrap();
+        let mtime = std::fs::metadata(src_dir.join("existing.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(dst_dir.join("src/existing.bin"))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        let full_manifest = build_manifest(std::slice::from_ref(&src_dir)).unwrap();
+        let sessions2 = SessionRegistry::new();
+        let dst2 = dst_dir.clone();
+        let recv2 = tokio::spawn(async move {
+            while let Some(conn) = rx.recv().await {
+                let outcome = receive_connection_with_sessions(
+                    conn,
+                    &dst2,
+                    pin,
+                    ConflictPolicy::Rename,
+                    None,
+                    sessions2.clone(),
+                    Some(stripe_cfg.clone()),
+                )
+                .await
+                .unwrap();
+                if matches!(outcome, ReceiveOutcome::Completed(_)) {
+                    break;
+                }
+            }
+        });
+        let (ep2, conn2) = crate::transport::connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+        assert!(negotiated_v5(&conn2));
+        send_batch_striped(
+            &conn2,
+            Some(StripeTarget {
+                peer_ip: Ipv4Addr::LOCALHOST,
+                local_bind_ip: Some(Ipv4Addr::LOCALHOST),
+                primary_port: port,
+                expected_fp: Some(id.fingerprint),
+                cc: CongestionMode::Cubic,
+                conns: 2,
+                skip_identical: true,
+            }),
+            &full_manifest,
+            pin,
+            4,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        ep2.wait_idle().await;
+        recv2.await.unwrap();
+
+        assert!(dst_dir.join("src/existing.bin").exists());
+        assert!(!dst_dir.join("src/existing (1).bin").exists());
+        assert_eq!(
+            std::fs::read(dst_dir.join("src/new_only.bin")).unwrap(),
+            b"brand-new-payload"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

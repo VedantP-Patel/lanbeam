@@ -23,9 +23,70 @@
       </div>
     </header>
 
+    <section id="hostQuicCard" class="card host-quic-card hidden">
+      <div class="card-head">
+        <div>
+          <h2>Send Files or Folder to a Peer (Direct QUIC)</h2>
+          <p class="subtitle">Streams directly from your disk to the target PC at multi-Gbps speed without browser staging.</p>
+        </div>
+        <span class="badge badge-direct">Fastest &bull; Resume</span>
+      </div>
+      <div class="host-quic-grid">
+        <div>
+          <div class="modal-field">
+            <label for="hostPeerSelect">Target Peer</label>
+            <select id="hostPeerSelect" class="select-input">
+              <option value="">Scanning for LAN peers...</option>
+            </select>
+          </div>
+          <label class="checkbox-row">
+            <input id="hostSkipIdentical" type="checkbox" checked />
+            <span>Skip identical already-transferred files (resume without duplicates)</span>
+          </label>
+        </div>
+        <div>
+          <div class="modal-field">
+            <label for="hostSendPath">Local File or Folder on This PC</label>
+            <div class="modal-row">
+              <input id="hostSendPath" type="text" placeholder="C:\path\to\file_or_folder" />
+              <button id="hostBrowseFolderBtn" class="btn btn-small" type="button">Browse Folder</button>
+              <button id="hostBrowseFileBtn" class="btn btn-small" type="button">Browse File</button>
+            </div>
+          </div>
+          <div class="modal-row" style="align-items:flex-end">
+            <div class="modal-field" style="flex:1;margin-bottom:0">
+              <label for="hostSendPin">Receiver Pairing PIN</label>
+              <input id="hostSendPin" type="text" placeholder="e.g. 482-915" />
+            </div>
+            <button id="hostStartQuicBtn" class="btn btn-primary" type="button" disabled>Start Direct QUIC Transfer</button>
+          </div>
+        </div>
+      </div>
+      <div id="hostSendErr" class="error-text hidden"></div>
+    </section>
+
+    <section id="progressBox" class="card progress-card hidden">
+      <div class="progress-meta">
+        <span id="progressLabel">Preparing...</span>
+        <span id="progressSpeed">0.0 MB/s</span>
+      </div>
+      <div class="progress-track">
+        <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+      </div>
+      <div class="progress-foot">
+        <span id="progressBytes" class="subtitle"></span>
+        <button id="cancelUploadBtn" class="btn btn-small btn-danger hidden" type="button">Cancel</button>
+      </div>
+    </section>
+
     <section class="grid-2">
-      <div class="card">
-        <h2>Drop Files or Folders to Send Here</h2>
+      <div id="httpDropCard" class="card">
+        <h2 id="httpDropTitle">Drop Files or Folders to Send Here</h2>
+        <div id="uploadTargetRow" class="target-row hidden">
+          <label for="uploadTargetSelect">Destination:</label>
+          <select id="uploadTargetSelect" class="select-input"></select>
+        </div>
+        <div id="localLargeWarn" class="warn-banner hidden"></div>
         <div id="dropzone" class="dropzone">
           <p>Drag &amp; drop files or entire folders here</p>
           <div class="btn-row">
@@ -34,19 +95,6 @@
           </div>
           <input id="fileInput" type="file" multiple hidden />
           <input id="folderInput" type="file" webkitdirectory multiple hidden />
-        </div>
-        <div id="progressBox" class="progress-box hidden">
-          <div class="progress-meta">
-            <span id="progressLabel">Preparing...</span>
-            <span id="progressSpeed">0.0 MB/s</span>
-          </div>
-          <div class="progress-track">
-            <div id="progressFill" class="progress-fill" style="width: 0%"></div>
-          </div>
-          <div class="progress-foot">
-            <span id="progressBytes" class="subtitle"></span>
-            <button id="cancelUploadBtn" class="btn btn-small btn-danger hidden" type="button">Cancel</button>
-          </div>
         </div>
       </div>
 
@@ -123,6 +171,10 @@
         <label for="sendPinInput">Receiver Pairing PIN</label>
         <input id="sendPinInput" type="text" placeholder="e.g. 482-915" />
       </div>
+      <label id="sendModalSkipRow" class="checkbox-row">
+        <input id="sendModalSkipIdentical" type="checkbox" checked />
+        <span>Skip identical already-transferred files (resume without duplicates)</span>
+      </label>
       <div id="sendModalErr" class="error-text hidden"></div>
       <div class="btn-row" style="justify-content:flex-end">
         <button id="confirmSendBtn" class="btn btn-primary" type="button">Start QUIC Transfer</button>

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -149,6 +149,8 @@ struct SendPeerRequest {
     peer_id: String,
     path: String,
     pin: String,
+    #[serde(default)]
+    skip_identical: Option<bool>,
 }
 
 /// Binds an available HTTP port, scanning `preferred..preferred+20` and falling back to `0`.
@@ -166,11 +168,23 @@ pub async fn bind_web_listener(preferred: u16) -> io::Result<(TcpListener, u16)>
 }
 
 pub fn build_router(state: WebState) -> Router {
+    let upload_cors_routes = Router::new()
+        .route("/api/info", get(api_info))
+        .route("/api/preflight-upload", post(api_preflight_upload))
+        .route(
+            "/api/upload-raw",
+            put(api_upload_raw).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/upload-bundle",
+            put(api_upload_bundle).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .layer(axum::middleware::from_fn(pna_upload_cors_middleware));
+
     Router::new()
         .route("/", get(serve_index))
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
-        .route("/api/info", get(api_info))
         .route("/api/qr", get(api_qr))
         .route("/api/peers", get(api_peers))
         .route("/api/files", get(api_list_files))
@@ -180,20 +194,38 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/open-folder", post(api_open_folder))
         .route("/api/pick-path", post(api_pick_path))
         .route("/api/set-out-dir", post(api_set_out_dir))
-        .route("/api/preflight-upload", post(api_preflight_upload))
         .route("/api/send-peer", post(api_send_peer))
         .route("/api/bench-peer", post(api_bench_peer))
-        .route(
-            "/api/upload-raw",
-            put(api_upload_raw).layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/api/upload-bundle",
-            put(api_upload_bundle).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-        )
         .route("/download/lanbeam.exe", get(api_download_self))
         .route("/ws", get(api_ws))
+        .merge(upload_cors_routes)
         .with_state(state)
+}
+
+async fn pna_upload_cors_middleware(req: Request, next: axum::middleware::Next) -> Response {
+    let mut resp = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, X-Rel-Path"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("access-control-allow-private-network"),
+        HeaderValue::from_static("true"),
+    );
+    resp
 }
 
 async fn serve_index() -> impl IntoResponse {
@@ -1014,7 +1046,88 @@ fn pick_windows_path(kind: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = if kind == "folder" {
-        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select folder to send via LANBeam'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+        r#"
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace LanBeamNative {
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    internal class FileOpenDialogRCW {}
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IFileDialog {
+        [PreserveSig] int Show(IntPtr hwndOwner);
+        void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+        void SetFileTypeIndex(uint iFileType);
+        void GetFileTypeIndex(out uint piFileType);
+        void Advise(IntPtr pfde, out uint pdwCookie);
+        void Unadvise(uint dwCookie);
+        void SetOptions(uint fos);
+        void GetOptions(out uint pfos);
+        void SetDefaultFolder(IShellItem psi);
+        void SetFolder(IShellItem psi);
+        void GetFolder(out IShellItem ppsi);
+        void GetCurrentSelection(out IShellItem ppsi);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+        void GetResult(out IShellItem ppsi);
+        void AddPlace(IShellItem psi, int alignment);
+        void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+        void Close(int hr);
+        void SetClientGuid(ref Guid guid);
+        void ClearClientData();
+        void SetFilter(IntPtr pFilter);
+    }
+    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IShellItem {
+        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+        void GetParent(out IShellItem ppsi);
+        void GetDisplayName(uint sigdnName, out IntPtr ppszName);
+        void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+        void Compare(IShellItem psi, uint hint, out int piOrder);
+    }
+    public static class Picker {
+        public static string PickFolder(string title) {
+            var dlg = (IFileDialog)new FileOpenDialogRCW();
+            try {
+                uint opts;
+                dlg.GetOptions(out opts);
+                dlg.SetOptions(opts | 0x20u | 0x40u | 0x800u);
+                dlg.SetTitle(title);
+                if (dlg.Show(IntPtr.Zero) == 0) {
+                    IShellItem item;
+                    dlg.GetResult(out item);
+                    try {
+                        IntPtr ptr;
+                        item.GetDisplayName(0x80058000u, out ptr);
+                        if (ptr != IntPtr.Zero) {
+                            try { return Marshal.PtrToStringUni(ptr); }
+                            finally { Marshal.FreeCoTaskMem(ptr); }
+                        }
+                    } finally {
+                        Marshal.ReleaseComObject(item);
+                    }
+                }
+                return null;
+            } finally {
+                Marshal.ReleaseComObject(dlg);
+            }
+        }
+    }
+}
+'@
+    $p = [LanBeamNative.Picker]::PickFolder('Select folder for LANBeam')
+    if ($p) { Write-Output $p }
+} catch {
+    Add-Type -AssemblyName System.Windows.Forms
+    $d = New-Object System.Windows.Forms.FolderBrowserDialog
+    $d.Description = 'Select folder for LANBeam'
+    if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }
+}
+"#
     } else {
         "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select file to send via LANBeam'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
     };
@@ -1041,6 +1154,13 @@ async fn api_send_peer(
             "Remote peer-send is disabled; open the Web UI on the host PC".to_string(),
         ));
     }
+    let src_path = PathBuf::from(&req.path);
+    if !src_path.exists() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Source path does not exist: {}", src_path.display()),
+        ));
+    }
     let peer = st
         .registry
         .find_by_query(&req.peer_id)
@@ -1051,13 +1171,17 @@ async fn api_send_peer(
     if routes.is_empty() {
         return Err((StatusCode::BAD_GATEWAY, "No reachable IP for peer".to_string()));
     }
-    let manifest = build_manifest(&[PathBuf::from(&req.path)])
+    let src_for_manifest = src_path.clone();
+    let manifest = tokio::task::spawn_blocking(move || build_manifest(&[src_for_manifest]))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Manifest worker failed: {e}")))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let total_bytes = manifest.total_bytes;
     let fp = peer.fingerprint_bytes();
     let qport = peer.quic_port;
     let ptx = st.progress_tx.clone();
     let pin = req.pin;
+    let skip_identical = req.skip_identical.unwrap_or(true);
     let label = req.path;
 
     tokio::spawn(async move {
@@ -1072,6 +1196,7 @@ async fn api_send_peer(
                     expected_fp: fp,
                     cc: CongestionMode::Cubic,
                     conns,
+                    skip_identical,
                 };
                 if let Err(e) =
                     send_batch_striped(&conn, Some(target), &manifest, &pin, 16, true, Some(ptx.clone()))
@@ -1150,6 +1275,7 @@ async fn api_bench_peer(
         expected_fp: fp,
         cc: CongestionMode::Cubic,
         conns,
+        skip_identical: false,
     };
     let (bytes, elapsed) =
         send_benchmark_striped(&conn, Some(target), mb, 8, &req.pin, Some(st.progress_tx.clone()))
@@ -1372,6 +1498,7 @@ mod tests {
                 peer_id: "p".into(),
                 path: "x".into(),
                 pin: "123-456".into(),
+                skip_identical: None,
             }),
         )
         .await;
@@ -1545,6 +1672,87 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("dup.txt")).unwrap(), b"first");
         assert_eq!(std::fs::read(dir.join("dup (1).txt")).unwrap(), b"second");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn pna_cors_upload_routes_and_nonexistent_send_path() {
+        let base = std::env::temp_dir().join("lanbeam_v051_web_pna_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (ptx, _) = broadcast::channel(8);
+        let state = WebState {
+            out_dir: Arc::new(RwLock::new(base.clone())),
+            persist_out_dir: false,
+            web_port: 8080,
+            quic_port: 53319,
+            pin: "123-456".into(),
+            registry: PeerRegistry::new(),
+            progress_tx: ptx,
+            snippets: Arc::new(RwLock::new(Vec::new())),
+        };
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345));
+
+        // 1. Nonexistent path in api_send_peer fails cleanly with BAD_REQUEST before dialing peers
+        let bad_send = api_send_peer(
+            ConnectInfo(local),
+            State(state.clone()),
+            Json(SendPeerRequest {
+                peer_id: "p".into(),
+                path: base.join("does_not_exist").to_string_lossy().to_string(),
+                pin: "123-456".into(),
+                skip_identical: Some(true),
+            }),
+        )
+        .await;
+        assert!(matches!(bad_send, Err((StatusCode::BAD_REQUEST, _))));
+
+        // 2. Real HTTP OPTIONS preflight + GET over loopback verify PNA headers strictly on upload/info routes
+        let (listener, port) = bind_web_listener(0).await.unwrap();
+        let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "OPTIONS /api/upload-raw HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://10.0.0.5:8080\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: X-Rel-Path\r\nAccess-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp).to_ascii_lowercase();
+        assert!(resp_str.contains("204 no content"));
+        assert!(resp_str.contains("access-control-allow-origin: *"));
+        assert!(resp_str.contains("access-control-allow-private-network: true"));
+        assert!(resp_str.contains("x-rel-path"));
+
+        // Non-upload sensitive route must NOT expose wildcard CORS / PNA headers
+        let mut s2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s2.write_all(
+            format!(
+                "OPTIONS /api/set-out-dir HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://10.0.0.5:8080\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp2 = Vec::new();
+        s2.read_to_end(&mut resp2).await.unwrap();
+        let resp2_str = String::from_utf8_lossy(&resp2).to_ascii_lowercase();
+        assert!(!resp2_str.contains("access-control-allow-origin"));
+        assert!(!resp2_str.contains("access-control-allow-private-network"));
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&base);
     }
 }
