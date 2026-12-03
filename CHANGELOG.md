@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.0
+### Speed & Protocol Breakthroughs
+- **TLS 1.3 AES-128-GCM Cipher Prioritization**: Configured custom `rustls` `CryptoProvider` ordering `TLS13_AES_128_GCM_SHA256` ahead of AES-256-GCM to save 4 AES rounds per QUIC packet.
+- **On-Demand 6-Connection `lanbeam/4` Striping & `512 KiB` Initial Window**: Raised `CubicConfig::initial_window` to `512 KiB`, lowered `initial_rtt` to `2 ms`, raised `ack_eliciting_threshold` to `16` and `packet_threshold` to `6`, bumped auto `--conns` to `6` for `>= 64 MiB` / `bench`, and skipped binding extra UDP sockets entirely when `conns == 1`.
+- **Zero-Copy Pooled Buffers & Anti-Contention Hashing**: Replaced `Bytes::from` allocation leaks with `Bytes::from_owner(PooledChunkBuf)` returning `4 MiB` buffers cleanly to `BufferPool` on ACK drop, and avoided nested Rayon thread-pool contention across parallel workers.
+- **NTFS `FileAllocationInfo` + Sequential Reorder Gate**: Preallocated clusters via Win32 `SetFileInformationByHandle(FileAllocationInfo = 5)` keeping `EOF = VDL = 0`, paired with a bounded per-file `SeqWriteReorderer` so out-of-order multi-connection chunks drain sequentially without NTFS `ValidDataLength` zero-fill stalls.
+- **Multi-File Micro-Bundle Acceleration**: Capped micro-bundles at `128` files (`MICRO_BUNDLE_MAX_FILES`), offloaded directory prep with `HashSet` deduplication into `spawn_blocking`, parallelized small-file reads and disk writes with Rayon, and applied mtimes directly on open handles via `apply_mtime_on_handle`.
+
+### Web Server & UI Hardening
+- Added RAII `PartFileCleanupGuard` in `PUT /api/upload-raw` to delete `.lanbeam.part` cleanly on client abort, fixed intra-bundle duplicate path collisions + added Rayon parallel writes in `PUT /api/upload-bundle`, and added write-permission probing in `POST /api/set-out-dir`.
+- Upgraded **Save All to Folder...** to 4-worker parallel streaming with cached directory handles, added live file search filtering (`#fileFilterInput`) + 300-row DOM cap + total size summary, added session PIN caching, `Escape`/`Enter` modal controls, and responsive mobile layout polish.
+
 ## v0.4.0
 ### Speed & Protocol Upgrades
 - **Multi-Connection Striped QUIC (`lanbeam/3` & `lanbeam/bench-v2`)**: Automatically stripes `>= 64 MiB` transfers (and `lanbeam bench`, configurable via `--conns`) across 4 parallel QUIC connections with session token handoff and optional ephemeral `extra_ports` fallback, while maintaining backwards compatibility with `lanbeam/2` and `lanbeam/1` peers.

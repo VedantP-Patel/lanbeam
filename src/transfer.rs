@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore, broadcast};
 use tokio::task::JoinSet;
@@ -16,17 +17,17 @@ use tokio::task::JoinSet;
 use crate::crypto::{NodeIdentity, PakeReceiver, PakeSender};
 use crate::error::{LanBeamError, Result};
 use crate::manifest::{
-    ConflictPolicy, FileMeta, MICRO_BUNDLE_TARGET_BYTES, TransferManifest, adaptive_lz4_compress,
-    sanitize_rel_path,
+    ConflictPolicy, FileMeta, MICRO_BUNDLE_MAX_FILES, MICRO_BUNDLE_TARGET_BYTES, TransferManifest,
+    adaptive_lz4_compress, sanitize_rel_path,
 };
 use crate::transport::{
-    ALPN_BENCH_V2, ALPN_V3, CongestionMode, ExtraQuicEndpoints, bind_extra_quic_endpoints,
+    ALPN_BENCH_V2, ALPN_V3, ALPN_V4, CongestionMode, ExtraQuicEndpoints, bind_extra_quic_endpoints,
     connect_to_peer_with_alpn, negotiated_bench, negotiated_bench_v2, negotiated_v2,
-    negotiated_v3,
+    negotiated_v3, negotiated_v4,
 };
 use crate::win_sys::{
-    TransferPowerAndTimerGuard, check_disk_limits, open_sequential_read, rename_with_retry,
-    to_extended_path,
+    TransferPowerAndTimerGuard, apply_mtime_on_handle, check_disk_limits, open_sequential_read,
+    preallocate_file_clusters, rename_with_retry, to_extended_path,
 };
 
 type PreparedChunk = (Vec<u8>, [u8; 32], Option<Vec<u8>>);
@@ -35,7 +36,8 @@ const LANE_LARGE_CHUNK: u8 = 1;
 const LANE_MICRO_BUNDLE: u8 = 2;
 const FRAME_EOF: u8 = 0xFF;
 const MAGIC_JOIN: u8 = 0xFE;
-const RAYON_BLAKE3_THRESHOLD: usize = 512 * 1024;
+const RAYON_BLAKE3_THRESHOLD: usize = 2 * 1024 * 1024;
+const SEQ_REORDER_MAX_BUFFERED: usize = 16;
 const V2_INFLIGHT_PER_STREAM: usize = 4;
 const LZ4_CIRCUIT_BREAKER_LIMIT: u8 = 3;
 const STATE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
@@ -43,16 +45,22 @@ const STATE_FLUSH_CHUNKS: u32 = 32;
 const MAX_CHUNK_WIRE_LEN: usize = 16 * 1024 * 1024;
 const MAX_BUNDLE_WIRE_LEN: usize = 16 * 1024 * 1024;
 
-/// Computes BLAKE3 using Rayon parallel tree hashing for large chunks (`>= 512 KiB`).
+/// Computes BLAKE3 checksum. Uses single-core SIMD when parallel QUIC workers already saturate cores,
+/// avoiding nested Rayon cache/thread-pool contention; enables Rayon tree hashing when alone.
 #[inline]
-fn fast_blake3(data: &[u8]) -> [u8; 32] {
-    if data.len() >= RAYON_BLAKE3_THRESHOLD {
+fn fast_blake3_ctx(data: &[u8], allow_rayon: bool) -> [u8; 32] {
+    if allow_rayon && data.len() >= RAYON_BLAKE3_THRESHOLD {
         let mut hasher = blake3::Hasher::new();
         hasher.update_rayon(data);
         *hasher.finalize().as_bytes()
     } else {
         *blake3::hash(data).as_bytes()
     }
+}
+
+#[inline]
+fn fast_blake3(data: &[u8]) -> [u8; 32] {
+    fast_blake3_ctx(data, false)
 }
 
 /// Parameters for dialing secondary QUIC striping connections (`lanbeam/3` or `lanbeam/bench-v2`).
@@ -247,7 +255,7 @@ impl FileHandlePool {
     }
 }
 
-/// Reusable buffer pool to eliminate `VirtualAlloc`/`VirtualFree` churn on 2–4 MiB chunks.
+/// Reusable buffer pool eliminating repeated `VirtualAlloc`/page-fault churn on 2–4 MiB chunks.
 struct BufferPool {
     buffers: std::sync::Mutex<Vec<Vec<u8>>>,
 }
@@ -261,17 +269,42 @@ impl BufferPool {
 
     fn acquire(&self, len: usize) -> Vec<u8> {
         if let Some(mut buf) = self.buffers.lock().unwrap().pop() {
-            buf.resize(len, 0);
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
             return buf;
         }
         vec![0u8; len]
     }
 
     fn release(&self, buf: Vec<u8>) {
+        if buf.is_empty() {
+            return;
+        }
         let mut guard = self.buffers.lock().unwrap();
-        if guard.len() < 16 {
+        if guard.len() < 32 {
             guard.push(buf);
         }
+    }
+}
+
+/// Zero-copy `Bytes` owner that automatically returns the backing buffer to [`BufferPool`] on drop.
+struct PooledChunkBuf {
+    buf: Vec<u8>,
+    len: usize,
+    pool: Arc<BufferPool>,
+}
+
+impl AsRef<[u8]> for PooledChunkBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for PooledChunkBuf {
+    fn drop(&mut self) {
+        let b = std::mem::take(&mut self.buf);
+        self.pool.release(b);
     }
 }
 
@@ -461,7 +494,8 @@ fn spawn_stream_forwarder(
 
 fn setup_stripe_session(
     primary_conn: &Connection,
-    multi_conn_enabled: bool,
+    register_session: bool,
+    extra_port_count: usize,
     sessions: &Arc<SessionRegistry>,
     stripe_cfg: Option<&ReceiverStripeConfig>,
 ) -> StripeSessionReceiver {
@@ -469,7 +503,7 @@ fn setup_stripe_session(
     let mut forwarders = vec![spawn_stream_forwarder(primary_conn.clone(), stream_tx.clone())];
     let joined_conns = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    if !multi_conn_enabled {
+    if !register_session {
         return StripeSessionReceiver {
             stripe_info: SessionStripeInfo {
                 session_token: [0u8; 16],
@@ -487,12 +521,15 @@ fn setup_stripe_session(
     let mut extra_ports = Vec::new();
     let mut extra_endpoints = None;
 
-    if let Some(cfg) = stripe_cfg {
+    if extra_port_count > 0
+        && let Some(cfg) = stripe_cfg
+    {
         let bind_ip = match primary_conn.local_ip() {
             Some(std::net::IpAddr::V4(ip)) => ip,
             _ => Ipv4Addr::LOCALHOST,
         };
-        if let Ok((eps, mut extra_rx)) = bind_extra_quic_endpoints(&cfg.identity, bind_ip, 3, cfg.cc)
+        if let Ok((eps, mut extra_rx)) =
+            bind_extra_quic_endpoints(&cfg.identity, bind_ip, extra_port_count, cfg.cc)
         {
             extra_ports = eps.ports.clone();
             extra_endpoints = Some(eps);
@@ -619,12 +656,20 @@ pub async fn send_batch_striped(
         .await
         .map_err(|e| LanBeamError::Protocol(format!("open control stream: {e}")))?;
 
+    let is_v4 = negotiated_v4(conn);
+    let is_v3 = negotiated_v3(conn);
+    let is_striped_proto = is_v4 || is_v3;
+    let requested_conns: u8 = stripe.as_ref().map_or(1, |t| t.conns.clamp(1, 8) as u8);
+
     let pake = PakeSender::start(pin);
     write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
     let peer_pake_msg: Vec<u8> = read_framed(&mut ctrl_recv, 4096).await?;
     let confirm_tag = pake.finish(&peer_pake_msg)?;
     write_framed(&mut ctrl_send, &confirm_tag).await?;
     write_framed(&mut ctrl_send, manifest).await?;
+    if is_v4 {
+        write_framed(&mut ctrl_send, &requested_conns).await?;
+    }
 
     let acceptance: ReceiverAcceptance = read_framed(&mut ctrl_recv, 16 * 1024 * 1024).await?;
     if !acceptance.accepted {
@@ -635,17 +680,16 @@ pub async fn send_batch_striped(
         return Err(LanBeamError::Protocol(format!("Receiver rejected: {reason}")));
     }
 
-    let is_v3 = negotiated_v3(conn);
     let mut conns = vec![conn.clone()];
     let mut extra_endpoints = Vec::new();
     let mut extra_conns = Vec::new();
-    if is_v3 {
+    if is_striped_proto {
         let stripe_info: SessionStripeInfo = read_framed(&mut ctrl_recv, 4096).await?;
         if let Some(target) = stripe.as_ref()
             && target.conns > 1
         {
-            let (eps, joined) =
-                connect_secondary_connections(target, &stripe_info, ALPN_V3.to_vec()).await;
+            let alpn = if is_v4 { ALPN_V4.to_vec() } else { ALPN_V3.to_vec() };
+            let (eps, joined) = connect_secondary_connections(target, &stripe_info, alpn).await;
             for c in &joined {
                 conns.push(c.clone());
             }
@@ -658,7 +702,7 @@ pub async fn send_batch_striped(
     let session_bytes = Arc::new(AtomicU64::new(0));
     let total_bytes = manifest.total_bytes.max(1);
 
-    if is_v3 || negotiated_v2(conn) {
+    if is_striped_proto || negotiated_v2(conn) {
         send_batch_v2(
             &conns,
             manifest,
@@ -765,7 +809,7 @@ async fn send_batch_v2(
         }
         cur_bytes += file.size;
         cur_bundle.push(file.clone());
-        if cur_bytes >= MICRO_BUNDLE_TARGET_BYTES {
+        if cur_bytes >= MICRO_BUNDLE_TARGET_BYTES || cur_bundle.len() >= MICRO_BUNDLE_MAX_FILES {
             bundles.push(std::mem::take(&mut cur_bundle));
             cur_bytes = 0;
         }
@@ -840,12 +884,13 @@ async fn send_batch_v2(
                         && streaks_c[fidx].load(Ordering::Relaxed) < LZ4_CIRCUIT_BREAKER_LIMIT;
 
                     let mut raw = bpool_c.acquire(raw_len);
+                    let allow_rayon_hash = num_workers <= 2;
                     let (raw_read, chunk_hash, maybe_comp) = tokio::task::spawn_blocking(
                         move || -> std::io::Result<PreparedChunk> {
-                            rpool_c.read_at(offset, &mut raw)?;
-                            let hash = fast_blake3(&raw);
+                            rpool_c.read_at(offset, &mut raw[..raw_len])?;
+                            let hash = fast_blake3_ctx(&raw[..raw_len], allow_rayon_hash);
                             let comp = if try_compress {
-                                adaptive_lz4_compress(&raw)
+                                adaptive_lz4_compress(&raw[..raw_len])
                             } else {
                                 None
                             };
@@ -868,7 +913,14 @@ async fn send_batch_v2(
                             bpool_c.release(raw_read);
                             (1u8, Bytes::from(c))
                         }
-                        None => (0u8, Bytes::from(raw_read)),
+                        None => (
+                            0u8,
+                            Bytes::from_owner(PooledChunkBuf {
+                                buf: raw_read,
+                                len: raw_len,
+                                pool: bpool_c.clone(),
+                            }),
+                        ),
                     };
 
                     let mut header = [0u8; 46];
@@ -906,10 +958,24 @@ async fn send_batch_v2(
 
                     let (bundle_hash, compressed, payload, raw_sum) =
                         tokio::task::spawn_blocking(move || -> Result<([u8; 32], u8, Vec<u8>, u64)> {
-                            let mut out = Vec::new();
+                            let file_blobs: Vec<Vec<u8>> = if batch.len() >= 16 {
+                                batch
+                                    .par_iter()
+                                    .map(|f| std::fs::read(to_extended_path(&f.source_path)))
+                                    .collect::<std::io::Result<Vec<Vec<u8>>>>()?
+                            } else {
+                                let mut v = Vec::with_capacity(batch.len());
+                                for f in &batch {
+                                    v.push(std::fs::read(to_extended_path(&f.source_path))?);
+                                }
+                                v
+                            };
+
+                            let total_payload: usize =
+                                file_blobs.iter().map(|d| 8 + d.len()).sum();
+                            let mut out = Vec::with_capacity(total_payload);
                             let mut sum = 0u64;
-                            for f in &batch {
-                                let data = std::fs::read(to_extended_path(&f.source_path))?;
+                            for (f, data) in batch.iter().zip(file_blobs.iter()) {
                                 let flen = u32::try_from(data.len()).map_err(|_| {
                                     LanBeamError::Protocol(format!(
                                         "small file exceeded 4GiB: {}",
@@ -919,7 +985,7 @@ async fn send_batch_v2(
                                 sum += data.len() as u64;
                                 out.extend_from_slice(&f.id.to_be_bytes());
                                 out.extend_from_slice(&flen.to_be_bytes());
-                                out.extend_from_slice(&data);
+                                out.extend_from_slice(data);
                             }
                             let hash = fast_blake3(&out);
                             let (comp_flag, payload) = if compress {
@@ -1297,12 +1363,161 @@ struct FileStateTracker {
     last_flush: Instant,
 }
 
+type QueuedChunkItem = (u32, Vec<u8>, usize, Arc<BufferPool>);
+
+struct PreparedReceiveBatch {
+    manifest: TransferManifest,
+    acceptance: ReceiverAcceptance,
+    file_map: HashMap<u32, Arc<ReceiveFileCtx>>,
+    resumed_bytes: u64,
+}
+
+struct SeqWriteReorderState {
+    next_chunk: u32,
+    queued: BTreeMap<u32, (Vec<u8>, usize, Arc<BufferPool>)>,
+    draining: bool,
+    bypassed: bool,
+}
+
+/// Ensures multi-connection chunks write strictly sequentially from offset `0 -> EOF` to NTFS
+/// so `ValidDataLength` never stalls on out-of-order zero-fills, falling back only past `SEQ_REORDER_MAX_BUFFERED`.
+struct SeqWriteReorderer {
+    chunk_size: u64,
+    pool: Arc<FileHandlePool>,
+    state: std::sync::Mutex<SeqWriteReorderState>,
+    write_mu: std::sync::Mutex<()>,
+}
+
+struct DrainFlagGuard<'a>(&'a std::sync::Mutex<SeqWriteReorderState>);
+
+impl Drop for DrainFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().draining = false;
+    }
+}
+
+impl SeqWriteReorderer {
+    fn new(chunk_size: u64, pool: Arc<FileHandlePool>, next_chunk: u32, bypassed: bool) -> Self {
+        Self {
+            chunk_size,
+            pool,
+            state: std::sync::Mutex::new(SeqWriteReorderState {
+                next_chunk,
+                queued: BTreeMap::new(),
+                draining: false,
+                bypassed,
+            }),
+            write_mu: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn write_chunk(
+        &self,
+        chunk_idx: u32,
+        offset: u64,
+        data: Vec<u8>,
+        data_len: usize,
+        rpool: Arc<BufferPool>,
+    ) -> Result<()> {
+        let mut overflow_flush: Option<Vec<QueuedChunkItem>> = None;
+        let should_drain = {
+            let mut st = self.state.lock().unwrap();
+            if st.bypassed || chunk_idx < st.next_chunk {
+                drop(st);
+                let _wg = self.write_mu.lock().unwrap();
+                let res = self.pool.write_at(offset, &data[..data_len]);
+                rpool.release(data);
+                return Ok(res?);
+            }
+            st.queued.insert(chunk_idx, (data, data_len, rpool));
+            if st.queued.len() > SEQ_REORDER_MAX_BUFFERED {
+                st.bypassed = true;
+                overflow_flush = Some(
+                    std::mem::take(&mut st.queued)
+                        .into_iter()
+                        .map(|(k, (b, l, p))| (k, b, l, p))
+                        .collect(),
+                );
+                false
+            } else if !st.draining && st.queued.contains_key(&st.next_chunk) {
+                st.draining = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if let Some(items) = overflow_flush {
+            let _wg = self.write_mu.lock().unwrap();
+            for (cidx, buf, len, bp) in items {
+                let off = cidx as u64 * self.chunk_size;
+                let res = self.pool.write_at(off, &buf[..len]);
+                bp.release(buf);
+                res?;
+            }
+            return Ok(());
+        }
+
+        if !should_drain {
+            return Ok(());
+        }
+
+        let _wg = self.write_mu.lock().unwrap();
+        let _drain_guard = DrainFlagGuard(&self.state);
+        loop {
+            let batch: Vec<QueuedChunkItem> = {
+                let mut st = self.state.lock().unwrap();
+                let mut out = Vec::new();
+                loop {
+                    let key = st.next_chunk;
+                    let Some((buf, len, bp)) = st.queued.remove(&key) else {
+                        break;
+                    };
+                    out.push((key, buf, len, bp));
+                    st.next_chunk += 1;
+                }
+                if out.is_empty() {
+                    st.draining = false;
+                    break;
+                }
+                out
+            };
+            for (cidx, buf, len, bp) in batch {
+                let off = cidx as u64 * self.chunk_size;
+                let res = self.pool.write_at(off, &buf[..len]);
+                bp.release(buf);
+                res?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_remaining(&self) -> Result<()> {
+        let _wg = self.write_mu.lock().unwrap();
+        let remaining: Vec<QueuedChunkItem> = {
+            let mut st = self.state.lock().unwrap();
+            std::mem::take(&mut st.queued)
+                .into_iter()
+                .map(|(k, (b, l, p))| (k, b, l, p))
+                .collect()
+        };
+        for (cidx, buf, len, bp) in remaining {
+            let off = cidx as u64 * self.chunk_size;
+            let res = self.pool.write_at(off, &buf[..len]);
+            bp.release(buf);
+            res?;
+        }
+        Ok(())
+    }
+}
+
 struct ReceiveFileCtx {
     meta: FileMeta,
     final_path: PathBuf,
     part_path: PathBuf,
     state_path: PathBuf,
     pool: Option<Arc<FileHandlePool>>,
+    reorder: Option<Arc<SeqWriteReorderer>>,
     tracker: Option<Mutex<FileStateTracker>>,
     remaining_chunks: AtomicU32,
     finalized: AtomicBool,
@@ -1313,6 +1528,9 @@ impl ReceiveFileCtx {
     fn finalize_sync(&self) -> Result<()> {
         if self.finalized.swap(true, Ordering::AcqRel) {
             return Ok(());
+        }
+        if let Some(reorder) = &self.reorder {
+            reorder.drain_remaining()?;
         }
         if self.meta.size >= crate::manifest::SMALL_FILE_THRESHOLD
             && to_extended_path(&self.part_path).exists()
@@ -1397,8 +1615,10 @@ pub async fn receive_connection_with_sessions(
 ) -> Result<ReceiveOutcome> {
     let _guard = TransferPowerAndTimerGuard::acquire();
     let start_time = Instant::now();
+    let is_v4 = negotiated_v4(&conn);
     let is_v3 = negotiated_v3(&conn);
-    let is_pipelined = is_v3 || negotiated_v2(&conn);
+    let is_striped_proto = is_v4 || is_v3;
+    let is_pipelined = is_striped_proto || negotiated_v2(&conn);
     let is_bench = negotiated_bench(&conn);
 
     // 1. Accept first stream and distinguish secondary MAGIC_JOIN from a primary PAKE control stream
@@ -1455,144 +1675,220 @@ pub async fn receive_connection_with_sessions(
     }
 
     let manifest: TransferManifest = read_framed(&mut ctrl_recv, 32 * 1024 * 1024).await?;
+    let requested_conns: u8 = if is_v4 {
+        read_framed(&mut ctrl_recv, 16).await?
+    } else if is_v3 {
+        4
+    } else {
+        1
+    };
 
-    let mut completed_chunks: HashMap<u32, HashSet<u32>> = HashMap::new();
-    let mut skip_files: HashSet<u32> = HashSet::new();
-    let mut resolved_paths: HashMap<u32, String> = HashMap::new();
-    let mut file_map: HashMap<u32, Arc<ReceiveFileCtx>> = HashMap::new();
-    let mut resumed_bytes: u64 = 0;
+    let out_dir_owned = out_dir.to_path_buf();
+    let prep_res = tokio::task::spawn_blocking(move || -> Result<PreparedReceiveBatch> {
+        let mut completed_chunks: HashMap<u32, HashSet<u32>> = HashMap::new();
+        let mut skip_files: HashSet<u32> = HashSet::new();
+        let mut resolved_paths: HashMap<u32, String> = HashMap::new();
+        let mut file_map: HashMap<u32, Arc<ReceiveFileCtx>> = HashMap::new();
+        let mut resumed_bytes: u64 = 0;
 
-    // Pre-pass: resolve target paths and check already-allocated .part sizes before disk-space enforcement
-    let mut existing_part_bytes: u64 = 0;
-    let mut planned: Vec<(&FileMeta, PathBuf)> = Vec::new();
-    for f in manifest.large_files.iter().chain(manifest.small_files.iter()) {
-        let safe_rel = sanitize_rel_path(&f.rel_path)?;
-        let final_path =
-            resolve_conflict_path(&out_dir.join(&safe_rel), conflict_policy, &mut skip_files, f.id)?;
-        resolved_paths.insert(f.id, final_path.to_string_lossy().to_string());
-        if skip_files.contains(&f.id) {
-            resumed_bytes += f.size;
-            continue;
+        let mut existing_part_bytes: u64 = 0;
+        let mut planned: Vec<(FileMeta, PathBuf)> = Vec::new();
+        for f in manifest.large_files.iter().chain(manifest.small_files.iter()) {
+            let safe_rel = sanitize_rel_path(&f.rel_path)?;
+            let final_path =
+                resolve_conflict_path(&out_dir_owned.join(&safe_rel), conflict_policy, &mut skip_files, f.id)?;
+            resolved_paths.insert(f.id, final_path.to_string_lossy().to_string());
+            if skip_files.contains(&f.id) {
+                resumed_bytes += f.size;
+                continue;
+            }
+            if f.size >= crate::manifest::SMALL_FILE_THRESHOLD {
+                let part_path = PathBuf::from(format!("{}.lanbeam.part", final_path.display()));
+                if let Ok(meta) = std::fs::metadata(to_extended_path(&part_path))
+                    && meta.len() <= f.size
+                {
+                    existing_part_bytes = existing_part_bytes.saturating_add(meta.len());
+                }
+            }
+            planned.push((f.clone(), final_path));
         }
-        if f.size >= crate::manifest::SMALL_FILE_THRESHOLD {
+
+        let remaining_space_needed = manifest
+            .total_bytes
+            .saturating_sub(resumed_bytes)
+            .saturating_sub(existing_part_bytes);
+        check_disk_limits(&out_dir_owned, remaining_space_needed, manifest.max_single_file)?;
+
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        for (f, final_path) in planned {
+            if let Some(parent) = final_path.parent()
+                && created_dirs.insert(parent.to_path_buf())
+            {
+                std::fs::create_dir_all(to_extended_path(parent))?;
+            }
+            if f.size == 0 {
+                let empty_f = File::create(to_extended_path(&final_path))?;
+                apply_mtime_on_handle(&empty_f, f.mtime_secs);
+                continue;
+            }
+
             let part_path = PathBuf::from(format!("{}.lanbeam.part", final_path.display()));
-            if let Ok(meta) = std::fs::metadata(to_extended_path(&part_path))
-                && meta.len() == f.size
-            {
-                existing_part_bytes = existing_part_bytes.saturating_add(f.size);
-            }
-        }
-        planned.push((f, final_path));
-    }
+            let state_path = PathBuf::from(format!("{}.lanbeam.state", final_path.display()));
 
-    let remaining_space_needed = manifest
-        .total_bytes
-        .saturating_sub(resumed_bytes)
-        .saturating_sub(existing_part_bytes);
-    if let Err(err) = check_disk_limits(out_dir, remaining_space_needed, manifest.max_single_file) {
-        let rejection = ReceiverAcceptance {
-            accepted: false,
-            completed_chunks: HashMap::new(),
-            skip_files: HashSet::new(),
-            resolved_paths: HashMap::new(),
+            let (pool, reorder, tracker, remaining_chunks) =
+                if f.size >= crate::manifest::SMALL_FILE_THRESHOLD {
+                    let total_chunks = f.total_chunks();
+                    let part_meta = std::fs::metadata(to_extended_path(&part_path)).ok();
+                    let part_len = part_meta
+                        .as_ref()
+                        .map(|m| m.len())
+                        .filter(|&l| l <= f.size)
+                        .unwrap_or(0);
+                    let mut bf = ResumeBitfield::new(f.size, f.chunk_size, total_chunks, f.mtime_secs);
+                    let mut resumed_valid = false;
+                    if part_meta.as_ref().is_some_and(|m| m.len() <= f.size)
+                        && to_extended_path(&state_path).exists()
+                        && let Ok(raw_state) = std::fs::read(to_extended_path(&state_path))
+                        && let Ok(loaded) = bincode::deserialize::<ResumeBitfield>(&raw_state)
+                        && loaded.file_size == f.size
+                        && loaded.chunk_size == f.chunk_size
+                        && loaded.total_chunks == total_chunks
+                        && loaded.mtime_secs == f.mtime_secs
+                        && loaded.bits.len() == (total_chunks as usize).div_ceil(8)
+                    {
+                        bf = loaded;
+                        resumed_valid = true;
+                    }
+                    let mut done_set = if resumed_valid {
+                        bf.to_hash_set()
+                            .into_iter()
+                            .filter(|&cidx| {
+                                let start = cidx as u64 * f.chunk_size as u64;
+                                let end = (start + f.chunk_size as u64).min(f.size);
+                                end <= part_len
+                            })
+                            .collect::<HashSet<u32>>()
+                    } else {
+                        HashSet::new()
+                    };
+                    if !resumed_valid || (part_len == 0 && !done_set.is_empty()) {
+                        let part_file = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(to_extended_path(&part_path))?;
+                        if preallocate_file_clusters(&part_file, f.size).is_err() {
+                            part_file.set_len(f.size)?;
+                        }
+                        bf = ResumeBitfield::new(f.size, f.chunk_size, total_chunks, f.mtime_secs);
+                        done_set.clear();
+                    }
+                    for &cidx in &done_set {
+                        let offset = cidx as u64 * f.chunk_size as u64;
+                        let clen = (f.size - offset).min(f.chunk_size as u64);
+                        resumed_bytes += clen;
+                    }
+                    let mut next_seq = 0u32;
+                    while done_set.contains(&next_seq) {
+                        next_seq += 1;
+                    }
+                    let seq_bypassed = !done_set.is_empty() && done_set.iter().any(|&c| c > next_seq);
+                    let remaining = total_chunks.saturating_sub(done_set.len() as u32);
+                    completed_chunks.insert(f.id, done_set);
+                    let handle_pool = Arc::new(FileHandlePool::new(part_path.clone()));
+                    let seq_reorder = Arc::new(SeqWriteReorderer::new(
+                        f.chunk_size as u64,
+                        handle_pool.clone(),
+                        next_seq,
+                        seq_bypassed,
+                    ));
+                    (
+                        Some(handle_pool),
+                        Some(seq_reorder),
+                        Some(Mutex::new(FileStateTracker {
+                            bitfield: bf,
+                            pending_since_flush: 0,
+                            last_flush: Instant::now(),
+                        })),
+                        remaining,
+                    )
+                } else {
+                    (None, None, None, 1)
+                };
+
+            let fid = f.id;
+            file_map.insert(
+                fid,
+                Arc::new(ReceiveFileCtx {
+                    meta: f,
+                    final_path,
+                    part_path,
+                    state_path,
+                    pool,
+                    reorder,
+                    tracker,
+                    remaining_chunks: AtomicU32::new(remaining_chunks),
+                    finalized: AtomicBool::new(false),
+                    conflict_policy,
+                }),
+            );
+        }
+
+        let acceptance = ReceiverAcceptance {
+            accepted: true,
+            completed_chunks,
+            skip_files,
+            resolved_paths,
         };
-        let _ = write_framed(&mut ctrl_send, &rejection).await;
-        let _ = write_framed(&mut ctrl_send, &err.to_string()).await;
-        let _ = ctrl_send.finish();
-        let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_send.stopped()).await;
-        return Err(err);
-    }
+        Ok(PreparedReceiveBatch {
+            manifest,
+            acceptance,
+            file_map,
+            resumed_bytes,
+        })
+    })
+    .await
+    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
 
-    for (f, final_path) in planned {
-        if let Some(parent) = final_path.parent() {
-            std::fs::create_dir_all(to_extended_path(parent))?;
+    let PreparedReceiveBatch {
+        manifest,
+        acceptance,
+        file_map,
+        resumed_bytes,
+    } = match prep_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let rejection = ReceiverAcceptance {
+                accepted: false,
+                completed_chunks: HashMap::new(),
+                skip_files: HashSet::new(),
+                resolved_paths: HashMap::new(),
+            };
+            let _ = write_framed(&mut ctrl_send, &rejection).await;
+            let _ = write_framed(&mut ctrl_send, &err.to_string()).await;
+            let _ = ctrl_send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_send.stopped()).await;
+            return Err(err);
         }
-        if f.size == 0 {
-            File::create(to_extended_path(&final_path))?;
-            apply_mtime(&final_path, f.mtime_secs);
-            continue;
-        }
-
-        let part_path = PathBuf::from(format!("{}.lanbeam.part", final_path.display()));
-        let state_path = PathBuf::from(format!("{}.lanbeam.state", final_path.display()));
-
-        let (pool, tracker, remaining_chunks) = if f.size >= crate::manifest::SMALL_FILE_THRESHOLD {
-            let total_chunks = f.total_chunks();
-            let mut bf = ResumeBitfield::new(f.size, f.chunk_size, total_chunks, f.mtime_secs);
-            if to_extended_path(&part_path).exists()
-                && to_extended_path(&state_path).exists()
-                && let Ok(raw_state) = std::fs::read(to_extended_path(&state_path))
-                && let Ok(loaded) = bincode::deserialize::<ResumeBitfield>(&raw_state)
-                && loaded.file_size == f.size
-                && loaded.chunk_size == f.chunk_size
-                && loaded.total_chunks == total_chunks
-                && loaded.mtime_secs == f.mtime_secs
-                && loaded.bits.len() == (total_chunks as usize).div_ceil(8)
-            {
-                bf = loaded;
-            }
-            if !to_extended_path(&part_path).exists()
-                || std::fs::metadata(to_extended_path(&part_path))
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-                    != f.size
-            {
-                let part_file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(to_extended_path(&part_path))?;
-                part_file.set_len(f.size)?;
-                bf = ResumeBitfield::new(f.size, f.chunk_size, total_chunks, f.mtime_secs);
-            }
-            let done_set = bf.to_hash_set();
-            for &cidx in &done_set {
-                let offset = cidx as u64 * f.chunk_size as u64;
-                let clen = (f.size - offset).min(f.chunk_size as u64);
-                resumed_bytes += clen;
-            }
-            let remaining = total_chunks.saturating_sub(done_set.len() as u32);
-            completed_chunks.insert(f.id, done_set);
-            (
-                Some(Arc::new(FileHandlePool::new(part_path.clone()))),
-                Some(Mutex::new(FileStateTracker {
-                    bitfield: bf,
-                    pending_since_flush: 0,
-                    last_flush: Instant::now(),
-                })),
-                remaining,
-            )
-        } else {
-            (None, None, 1)
-        };
-
-        file_map.insert(
-            f.id,
-            Arc::new(ReceiveFileCtx {
-                meta: f.clone(),
-                final_path,
-                part_path,
-                state_path,
-                pool,
-                tracker,
-                remaining_chunks: AtomicU32::new(remaining_chunks),
-                finalized: AtomicBool::new(false),
-                conflict_policy,
-            }),
-        );
-    }
-
-    let acceptance = ReceiverAcceptance {
-        accepted: true,
-        completed_chunks,
-        skip_files,
-        resolved_paths,
     };
     write_framed(&mut ctrl_send, &acceptance).await?;
 
-    let mut stripe_session =
-        setup_stripe_session(&conn, is_v3, &sessions, stripe_cfg.as_ref());
-    if is_v3 {
+    let register_stripe = is_v3 || (is_v4 && requested_conns > 1);
+    let extra_ports_count = if is_v4 {
+        requested_conns.saturating_sub(1).min(7) as usize
+    } else if is_v3 {
+        3
+    } else {
+        0
+    };
+    let mut stripe_session = setup_stripe_session(
+        &conn,
+        register_stripe,
+        extra_ports_count,
+        &sessions,
+        stripe_cfg.as_ref(),
+    );
+    if is_striped_proto {
         write_framed(&mut ctrl_send, &stripe_session.stripe_info).await?;
     }
 
@@ -1816,7 +2112,7 @@ async fn process_large_chunk_frame(
     }
 
     let mut payload = rpool.acquire(payload_len);
-    recv.read_exact(&mut payload)
+    recv.read_exact(&mut payload[..payload_len])
         .await
         .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
 
@@ -1825,12 +2121,13 @@ async fn process_large_chunk_frame(
         .as_ref()
         .ok_or_else(|| LanBeamError::Protocol("missing handle pool".into()))?
         .clone();
+    let reorder = ctx.reorder.clone();
     let offset = chunk_idx as u64 * ctx.meta.chunk_size as u64;
     let rpool_ret = rpool.clone();
 
     let raw_len = tokio::task::spawn_blocking(move || -> Result<u64> {
-        let raw = if compressed {
-            if payload.len() < 4 {
+        let (raw, raw_len) = if compressed {
+            if payload_len < 4 {
                 rpool_ret.release(payload);
                 return Err(LanBeamError::Protocol("truncated lz4 chunk".into()));
             }
@@ -1841,15 +2138,16 @@ async fn process_large_chunk_frame(
                     "uncompressed chunk size {uncomp_len} exceeds limit"
                 )));
             }
-            let dec = lz4_flex::decompress_size_prepended(&payload)
+            let dec = lz4_flex::decompress_size_prepended(&payload[..payload_len])
                 .map_err(|e| LanBeamError::Protocol(format!("lz4 decompress: {e}")))?;
             rpool_ret.release(payload);
-            dec
+            let dlen = dec.len();
+            (dec, dlen)
         } else {
-            payload
+            (payload, payload_len)
         };
 
-        let actual_hash = fast_blake3(&raw);
+        let actual_hash = fast_blake3(&raw[..raw_len]);
         if actual_hash != expected_hash {
             rpool_ret.release(raw);
             return Err(LanBeamError::IntegrityMismatch {
@@ -1859,11 +2157,14 @@ async fn process_large_chunk_frame(
             });
         }
 
-        let raw_len = raw.len() as u64;
-        let write_res = pool.write_at(offset, &raw);
-        rpool_ret.release(raw);
-        write_res?;
-        Ok(raw_len)
+        if let Some(seq) = reorder {
+            seq.write_chunk(chunk_idx, offset, raw, raw_len, rpool_ret)?;
+        } else {
+            let write_res = pool.write_at(offset, &raw[..raw_len]);
+            rpool_ret.release(raw);
+            write_res?;
+        }
+        Ok(raw_len as u64)
     })
     .await
     .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
@@ -1944,6 +2245,7 @@ async fn process_micro_bundle_frame(
         }
 
         let mut cursor = 0usize;
+        let mut entries: Vec<(&ReceiveFileCtx, usize, usize)> = Vec::new();
         let mut total_written = 0u64;
         while cursor + 8 <= raw.len() {
             let fid = u32::from_be_bytes(raw[cursor..cursor + 4].try_into().unwrap());
@@ -1955,16 +2257,31 @@ async fn process_micro_bundle_frame(
             let ctx = fmap_c
                 .get(&fid)
                 .ok_or_else(|| LanBeamError::Protocol(format!("unknown bundle file_id {fid}")))?;
-            let mut out_f = File::create(to_extended_path(&ctx.final_path))?;
-            out_f.write_all(&raw[cursor..cursor + flen])?;
-            out_f.flush()?;
-            apply_mtime(&ctx.final_path, ctx.meta.mtime_secs);
-            ctx.finalized.store(true, Ordering::Release);
+            entries.push((ctx.as_ref(), cursor, cursor + flen));
             cursor += flen;
             total_written += flen as u64;
         }
         if cursor != raw.len() {
             return Err(LanBeamError::Protocol("trailing bytes in micro-bundle".into()));
+        }
+
+        if entries.len() >= 16 {
+            entries
+                .par_iter()
+                .try_for_each(|(ctx, start, end)| -> std::io::Result<()> {
+                    let mut out_f = File::create(to_extended_path(&ctx.final_path))?;
+                    out_f.write_all(&raw[*start..*end])?;
+                    apply_mtime_on_handle(&out_f, ctx.meta.mtime_secs);
+                    ctx.finalized.store(true, Ordering::Release);
+                    Ok(())
+                })?;
+        } else {
+            for (ctx, start, end) in entries {
+                let mut out_f = File::create(to_extended_path(&ctx.final_path))?;
+                out_f.write_all(&raw[start..end])?;
+                apply_mtime_on_handle(&out_f, ctx.meta.mtime_secs);
+                ctx.finalized.store(true, Ordering::Release);
+            }
         }
         Ok(total_written)
     })
@@ -2043,7 +2360,7 @@ pub async fn send_benchmark_striped(
     let chunk_cursor = Arc::new(AtomicUsize::new(0));
     let bytes_done = Arc::new(AtomicU64::new(0));
     let template = Bytes::from(vec![0x5Au8; chunk_size]);
-    let template_hash = fast_blake3(&template);
+    let template_hash = fast_blake3_ctx(&template, true);
 
     let mut worker_set: JoinSet<Result<()>> = JoinSet::new();
     for worker_idx in 0..num_workers {
@@ -2167,8 +2484,13 @@ async fn receive_benchmark_after_pake(
     let (total_bytes, _chunk_size): (u64, u32) = read_framed(&mut ctrl_recv, 64).await?;
     write_framed(&mut ctrl_send, &true).await?;
 
-    let mut stripe_session =
-        setup_stripe_session(&conn, is_bench_v2, &sessions, stripe_cfg.as_ref());
+    let mut stripe_session = setup_stripe_session(
+        &conn,
+        is_bench_v2,
+        if is_bench_v2 { 5 } else { 0 },
+        &sessions,
+        stripe_cfg.as_ref(),
+    );
     if is_bench_v2 {
         write_framed(&mut ctrl_send, &stripe_session.stripe_info).await?;
     }
@@ -2228,12 +2550,12 @@ async fn receive_benchmark_after_pake(
                             return Err(LanBeamError::Protocol("bench frame too large".into()));
                         }
                         let mut buf = rpool_c.acquire(len);
-                        recv.read_exact(&mut buf)
+                        recv.read_exact(&mut buf[..len])
                             .await
                             .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
                         let rpool_ret = rpool_c.clone();
                         let ok = tokio::task::spawn_blocking(move || {
-                            let matched = fast_blake3(&buf) == expected_hash;
+                            let matched = fast_blake3(&buf[..len]) == expected_hash;
                             rpool_ret.release(buf);
                             matched
                         })
@@ -2633,6 +2955,7 @@ mod tests {
                 part_path: part_path.clone(),
                 state_path: state_path.clone(),
                 pool: None,
+                reorder: None,
                 tracker: Some(Mutex::new(FileStateTracker {
                     bitfield: bf,
                     pending_since_flush: 1,
@@ -2687,6 +3010,9 @@ mod tests {
         let tag = pake.finish(&peer_msg).unwrap();
         write_framed(&mut ctrl_send, &tag).await.unwrap();
         write_framed(&mut ctrl_send, &manifest).await.unwrap();
+        if negotiated_v4(&conn) {
+            write_framed(&mut ctrl_send, &1u8).await.unwrap();
+        }
         let _acc: ReceiverAcceptance = read_framed(&mut ctrl_recv, 1024 * 1024).await.unwrap();
 
         let (mut data_send, mut data_recv) = conn.open_bi().await.unwrap();
@@ -2696,7 +3022,7 @@ mod tests {
         bad_hdr[5..9].copy_from_slice(&0u32.to_be_bytes());
         bad_hdr[42..46].copy_from_slice(&(u32::MAX).to_be_bytes());
         data_send.write_all(&bad_hdr).await.unwrap();
-        if negotiated_v3(&conn) || negotiated_v2(&conn) {
+        if negotiated_v4(&conn) || negotiated_v3(&conn) || negotiated_v2(&conn) {
             let mut ack = [1u8; 10];
             let _ = data_recv.read_exact(&mut ack).await;
             assert_eq!(ack[9], 0);
@@ -2839,12 +3165,13 @@ mod tests {
         });
 
         let manifest = build_manifest(std::slice::from_ref(&src_dir)).unwrap();
-        let (ep, conn) = crate::transport::connect_to_peer(
+        let (ep, conn) = crate::transport::connect_to_peer_with_alpn(
             Ipv4Addr::LOCALHOST,
             port,
             Some(Ipv4Addr::LOCALHOST),
             Some(id.fingerprint),
             CongestionMode::Cubic,
+            vec![ALPN_V3.to_vec()],
         )
         .await
         .unwrap();
@@ -2920,6 +3247,110 @@ mod tests {
         );
         assert!(matches!(recv_res.unwrap(), Err(LanBeamError::InsufficientSpace { .. })));
         ep.wait_idle().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pooled_chunk_buf_returns_buffer_on_drop() {
+        let pool = Arc::new(BufferPool::new());
+        {
+            let mut v = pool.acquire(1024);
+            v[0] = 0xAA;
+            let bytes = Bytes::from_owner(PooledChunkBuf {
+                buf: v,
+                len: 512,
+                pool: pool.clone(),
+            });
+            assert_eq!(bytes.len(), 512);
+            assert_eq!(bytes[0], 0xAA);
+            assert_eq!(pool.buffers.lock().unwrap().len(), 0);
+        }
+        assert_eq!(pool.buffers.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lanbeam_v4_transfer_and_seq_reorder_consistency() {
+        let id = Arc::new(NodeIdentity::generate().unwrap());
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "135-246";
+
+        let base = std::env::temp_dir().join("lanbeam_v4_reorder_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let big: Vec<u8> = (0..(18 * 1024 * 1024))
+            .map(|i| ((i * 59 + 11) % 251) as u8)
+            .collect();
+        std::fs::write(src_dir.join("seq18.bin"), &big).unwrap();
+        for i in 0..200 {
+            std::fs::write(src_dir.join(format!("m_{i}.txt")), format!("multi-{i}")).unwrap();
+        }
+
+        let sessions = SessionRegistry::new();
+        let stripe_cfg = ReceiverStripeConfig {
+            identity: id.clone(),
+            cc: CongestionMode::Cubic,
+        };
+        let dst_clone = dst_dir.clone();
+        let recv_task = tokio::spawn(async move {
+            let mut completed = None;
+            while let Some(conn) = rx.recv().await {
+                let outcome = receive_connection_with_sessions(
+                    conn,
+                    &dst_clone,
+                    pin,
+                    ConflictPolicy::Overwrite,
+                    None,
+                    sessions.clone(),
+                    Some(stripe_cfg.clone()),
+                )
+                .await?;
+                if let ReceiveOutcome::Completed(m) = outcome {
+                    completed = Some(m);
+                    break;
+                }
+            }
+            completed.ok_or_else(|| LanBeamError::Protocol("never completed".into()))
+        });
+
+        let manifest = build_manifest(std::slice::from_ref(&src_dir)).unwrap();
+        let (ep, conn) = crate::transport::connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+        assert!(negotiated_v4(&conn));
+
+        let target = StripeTarget {
+            peer_ip: Ipv4Addr::LOCALHOST,
+            local_bind_ip: Some(Ipv4Addr::LOCALHOST),
+            primary_port: port,
+            expected_fp: Some(id.fingerprint),
+            cc: CongestionMode::Cubic,
+            conns: 6,
+        };
+
+        let (send_res, recv_res) = tokio::join!(
+            send_batch_striped(&conn, Some(target), &manifest, pin, 12, true, None),
+            recv_task
+        );
+        send_res.unwrap();
+        recv_res.unwrap().unwrap();
+        ep.wait_idle().await;
+        assert_eq!(std::fs::read(dst_dir.join("src/seq18.bin")).unwrap(), big);
+        for i in 0..200 {
+            assert_eq!(
+                std::fs::read_to_string(dst_dir.join(format!("src/m_{i}.txt"))).unwrap(),
+                format!("multi-{i}")
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

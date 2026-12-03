@@ -32,14 +32,14 @@ lanbeam receive --out D:\Received
 # 2. Send a file or entire folder (auto-discovers Direct Ethernet 169.254.x.x first)
 lanbeam send D:\MyFolder --pin 482-915
 
-# 3. Send with custom streams/connections & BBR congestion control (auto: 4 conns >=64 MiB)
-lanbeam send .\big-archive.iso --to 169.254.10.20 --streams 16 --conns 4 --cc bbr
+# 3. Send with custom streams/connections & BBR congestion control (auto: 6 conns >=64 MiB)
+lanbeam send .\big-archive.iso --to 169.254.10.20 --streams 16 --conns 6 --cc bbr
 
 # 4. Scan local NICs and active peers
 lanbeam peers
 
-# 5. Run a zero-disk multi-connection synthetic QUIC link speed benchmark (256 MiB)
-lanbeam bench --mb 256 --conns 4 --pin 482-915
+# 5. Run a zero-disk multi-connection synthetic QUIC link speed benchmark (256 MiB across 6 conns)
+lanbeam bench --mb 256 --conns 6 --pin 482-915
 ```
 
 You can also **drag and drop any file or folder directly onto `lanbeam.exe`** in Windows Explorer to send it immediately.
@@ -48,11 +48,11 @@ You can also **drag and drop any file or folder directly onto `lanbeam.exe`** in
 
 ## Key Features
 
-- **Multi-Connection Striped QUIC (`lanbeam/3`)**: Negotiates `lanbeam/3` ALPN (with `lanbeam/2` and `lanbeam/1` fallback), automatically striping `>= 64 MiB` transfers across 4 parallel QUIC connections (`--conns` override), zero-copy `SendStream::write_all_chunks(Bytes)`, parallel Rayon `blake3` tree hashing (`>= 512 KiB`), 4-deep sliding-window pipelining, `16 MiB` UDP buffers, `128 MiB` flow-control windows, and Windows 1 ms timer resolution (`timeBeginPeriod(1)`).
+- **Multi-Connection Striped QUIC (`lanbeam/4`)**: Negotiates `lanbeam/4` ALPN (with `lanbeam/3`, `lanbeam/2`, and `lanbeam/1` fallback), prioritizing hardware **AES-128-GCM** (`rustls`), automatically striping `>= 64 MiB` transfers across 6 parallel QUIC connections (`--conns` override) with on-demand UDP sockets (`0` extra sockets when `conns=1`), `512 KiB` Cubic `initial_window`, zero-copy `Bytes::from_owner` buffer reuse, and Windows 1 ms timer resolution (`timeBeginPeriod(1)`).
 - **Dual-Lane Engine**:
-  - **Lane A (`>= 256 KiB`)**: Adaptive chunks up to `4 MiB` (`>= 256 MiB` files), ordered chunk dispatch (avoiding NTFS `ValidDataLength` zero-fill write amplification), **single-pass in-memory BLAKE3** (0 extra disk reads, `<50 ms` startup), 3-strike LZ4 compression circuit-breaker, pooled handles/buffers, explicit disk-space / FAT32 rejection reasons over QUIC, and **zero-loss resumable `.lanbeam.part` + binary `.lanbeam.state`** bitfields.
-  - **Lane B (`< 256 KiB`)**: Packs thousands of small files into compact 4 MiB micro-bundles to eliminate per-file syscall overhead.
-- **Web UI**: Dynamic **Receive & Share Folder** selector + config persistence (`%LOCALAPPDATA%\LANBeam\config.json`), upfront **Preflight Space / FAT32 Check** (`507`), batched `<256 KiB` browser uploads (`PUT /api/upload-bundle`), 4-way parallel large-file uploads with cancel & `.part` cleanup, **Save All to Folder...** + streaming ZIP64 **Download All (.zip)**, 1-click **Test Speed** & **Send (QUIC)** on peer cards (`127.0.0.1`), and cross-origin clipboard copy.
+  - **Lane A (`>= 256 KiB`)**: Adaptive chunks up to `4 MiB` (`>= 256 MiB` files), NTFS `FileAllocationInfo` preallocation + sequential write reorder gate (zero out-of-order `ValidDataLength` stalls), **single-pass in-memory BLAKE3** (0 extra disk reads, `<50 ms` startup), 3-strike LZ4 compression circuit-breaker, explicit disk-space / FAT32 rejection reasons over QUIC, and **zero-loss resumable `.lanbeam.part` + binary `.lanbeam.state`** bitfields.
+  - **Lane B (`< 256 KiB`)**: Parallel Rayon-accelerated micro-bundles (`<= 4 MiB` / `<= 128` files) with single-handle timestamps to accelerate thousands of tiny files.
+- **Web UI**: Dynamic **Receive & Share Folder** selector with write-permission probe + config persistence (`%LOCALAPPDATA%\LANBeam\config.json`), live file filter + count/size summary, upfront **Preflight Space / FAT32 Check** (`507`), batched `<256 KiB` browser uploads (`PUT /api/upload-bundle`), 4-way parallel large-file uploads with RAII `.part` abort cleanup, 4-way parallel **Save All to Folder...** + streaming ZIP64 **Download All (.zip)**, 1-click **Test Speed** & **Send (QUIC)** on peer cards (`127.0.0.1`), and cross-origin clipboard copy.
 - **Security**: Ephemeral TLS 1.3 certificates pinned by SHA-256 fingerprint + **SPAKE2** mutual PIN authentication.
 - **Windows Hardened**: `+crt-static` standalone binary, `\\?\` long-path support, reserved-name (`CON`, `NUL`, `AUX`) sanitization, Defender rename retry-with-backoff, sleep prevention, and FAT32 4 GiB / disk-space pre-checks.
 

@@ -92,6 +92,53 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn SetThreadExecutionState(esFlags: u32) -> u32;
+    fn SetFileInformationByHandle(
+        hFile: isize,
+        FileInformationClass: i32,
+        lpFileInformation: *const std::ffi::c_void,
+        dwBufferSize: u32,
+    ) -> i32;
+}
+
+/// Preallocates contiguous NTFS clusters via `FileAllocationInfo` (class 5) while keeping `EOF = VDL = 0`,
+/// preventing fragmentation and synchronous NTFS zero-fill pauses on sequential writes.
+pub fn preallocate_file_clusters(file: &std::fs::File, size: u64) -> std::io::Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        const FILE_ALLOCATION_INFO_CLASS: i32 = 5;
+        let alloc_bytes = i64::try_from(size)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "size overflow"))?;
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as isize,
+                FILE_ALLOCATION_INFO_CLASS,
+                &alloc_bytes as *const i64 as *const std::ffi::c_void,
+                std::mem::size_of::<i64>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, size);
+        Ok(())
+    }
+}
+
+/// Applies modification timestamp directly onto an already-open `File` handle without reopening it.
+pub fn apply_mtime_on_handle(file: &std::fs::File, mtime_secs: i64) {
+    if mtime_secs > 0
+        && let Some(ts) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(mtime_secs as u64))
+    {
+        let _ = file.set_modified(ts);
+    }
 }
 
 /// Retries a final file rename with exponential backoff to handle transient Windows Defender

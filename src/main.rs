@@ -28,7 +28,7 @@ use crate::transfer::{
 };
 use crate::transport::{
     ALPN_BENCH, ALPN_BENCH_V2, CongestionMode, connect_with_alpn_fallback, connect_with_fallback,
-    infer_local_bind_ip, negotiated_v2, negotiated_v3, start_quic_servers,
+    infer_local_bind_ip, negotiated_v2, negotiated_v3, negotiated_v4, start_quic_servers,
 };
 use crate::web::{WebState, bind_web_listener, build_router};
 use crate::win_sys::load_saved_out_dir;
@@ -212,10 +212,16 @@ async fn run_send(
 
     let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
     let effective_conns = conns
-        .unwrap_or(if manifest.total_bytes >= 64 * 1024 * 1024 { 4 } else { 1 })
+        .unwrap_or(if manifest.total_bytes >= 64 * 1024 * 1024 { 6 } else { 1 })
         .clamp(1, 8);
     let transfer_start = Instant::now();
-    let proto_label = if negotiated_v3(&conn) {
+    let proto_label = if negotiated_v4(&conn) {
+        if effective_conns > 1 {
+            format!("lanbeam/4 ({effective_conns} conns)")
+        } else {
+            "lanbeam/4".to_string()
+        }
+    } else if negotiated_v3(&conn) {
         if effective_conns > 1 {
             format!("lanbeam/3 ({effective_conns} conns)")
         } else {

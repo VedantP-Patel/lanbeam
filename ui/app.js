@@ -20,6 +20,8 @@ const spaceBadge = document.getElementById('spaceBadge');
 const outDirRow = document.getElementById('outDirRow');
 const outDirValue = document.getElementById('outDirValue');
 const saveAllFolderBtn = document.getElementById('saveAllFolderBtn');
+const fileFilterInput = document.getElementById('fileFilterInput');
+const filesSummary = document.getElementById('filesSummary');
 
 let isLoopbackClient = false;
 let activeUploadXhrs = new Set();
@@ -28,6 +30,7 @@ let activeSendPeer = null;
 let sendModalMode = 'send';
 let cachedSnippets = [];
 let cachedFiles = [];
+const peerPinCache = new Map();
 
 document.getElementById('pickFilesBtn').onclick = () => fileInput.click();
 document.getElementById('pickFolderBtn').onclick = () => folderInput.click();
@@ -36,6 +39,7 @@ document.getElementById('refreshFilesBtn').onclick = loadFiles;
 document.getElementById('openFolderBtn').onclick = () => fetch('/api/open-folder', { method: 'POST' });
 document.getElementById('changeFolderBtn').onclick = changeOutputFolder;
 saveAllFolderBtn.onclick = saveAllToPickedFolder;
+fileFilterInput.oninput = renderFilesList;
 document.getElementById('sendSnippetBtn').onclick = sendSnippet;
 document.getElementById('copyPinBtn').onclick = () => copyText(document.getElementById('pinValue').textContent, document.getElementById('copyPinBtn'));
 
@@ -360,10 +364,13 @@ function openPeerModal(mode, peer) {
   activeSendPeer = peer;
   sendModalErr.classList.add('hidden');
   sendModalRoute.textContent = `Preferred route: ${peer.route} (${peer.isDirect ? 'Direct Ethernet 169.254' : 'LAN'})`;
+  if (peerPinCache.has(peer.peerId)) {
+    sendPinInput.value = peerPinCache.get(peer.peerId);
+  }
   if (mode === 'bench') {
     sendModalTitle.textContent = `Test QUIC Speed with ${peer.hostname}`;
     sendPathField.classList.add('hidden');
-    confirmSendBtn.textContent = 'Run 256 MiB Speed Test';
+    confirmSendBtn.textContent = 'Run 128 MiB Speed Test';
     sendModal.classList.remove('hidden');
     sendPinInput.focus();
   } else {
@@ -376,6 +383,22 @@ function openPeerModal(mode, peer) {
 }
 
 document.getElementById('closeSendModalBtn').onclick = () => sendModal.classList.add('hidden');
+sendModal.addEventListener('click', e => {
+  if (e.target === sendModal) sendModal.classList.add('hidden');
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !sendModal.classList.contains('hidden')) {
+    sendModal.classList.add('hidden');
+  }
+});
+[sendPathInput, sendPinInput].forEach(el => {
+  el.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !sendModal.classList.contains('hidden')) {
+      e.preventDefault();
+      confirmSendBtn.click();
+    }
+  });
+});
 document.getElementById('browseFileBtn').onclick = () => pickHostPath('file');
 document.getElementById('browseFolderBtn').onclick = () => pickHostPath('folder');
 
@@ -395,6 +418,7 @@ async function pickHostPath(kind) {
 confirmSendBtn.onclick = async () => {
   if (!activeSendPeer) return;
   const pin = sendPinInput.value.trim();
+  if (pin) peerPinCache.set(activeSendPeer.peerId, pin);
   if (sendModalMode === 'bench') {
     if (!pin) {
       sendModalErr.textContent = 'Please enter the receiver pairing PIN.';
@@ -405,13 +429,13 @@ confirmSendBtn.onclick = async () => {
     progressBox.classList.remove('hidden');
     progressFill.style.background = '';
     progressFill.style.width = '10%';
-    progressLabel.textContent = `Running 256 MiB synthetic QUIC benchmark with ${activeSendPeer.hostname}...`;
+    progressLabel.textContent = `Running 128 MiB synthetic QUIC benchmark with ${activeSendPeer.hostname}...`;
     progressSpeed.textContent = '';
     progressBytes.textContent = '';
     const res = await fetch('/api/bench-peer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ peer_id: activeSendPeer.peerId, pin, mb: 256, conns: 4 })
+      body: JSON.stringify({ peer_id: activeSendPeer.peerId, pin, mb: 128, conns: 6 })
     });
     if (!res.ok) {
       const msg = await res.text();
@@ -473,8 +497,10 @@ function connectWs() {
       progressFill.style.width = `${pct.toFixed(1)}%`;
       progressSpeed.textContent = `${p.speed_mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps)`;
       progressBytes.textContent = `${formatBytes(p.bytes_done)} / ${formatBytes(p.total_bytes)}`;
-      progressLabel.textContent = p.finished ? 'Transfer Complete!' : `${p.direction}: ${p.current_file}`;
-      if (p.finished) loadFiles();
+      progressLabel.textContent = p.finished
+        ? (p.direction === 'bench' ? 'Benchmark complete!' : 'Transfer Complete!')
+        : `${p.direction}: ${p.current_file}`;
+      if (p.finished && p.direction !== 'bench') loadFiles();
     } catch {}
   };
   ws.onclose = () => setTimeout(connectWs, 3000);
@@ -482,13 +508,17 @@ function connectWs() {
 connectWs();
 
 async function loadFiles() {
-  const files = await fetch('/api/files').then(r => r.json());
-  cachedFiles = files;
+  cachedFiles = await fetch('/api/files').then(r => r.json());
+  renderFilesList();
+}
+
+function renderFilesList() {
   const box = document.getElementById('filesList');
   const zipBtn = document.getElementById('downloadZipBtn');
-  if (!files.length) {
+  if (!cachedFiles.length) {
     zipBtn.classList.add('hidden');
     saveAllFolderBtn.classList.add('hidden');
+    filesSummary.textContent = '';
     box.innerHTML = '<div class="subtitle">No files in output directory yet.</div>';
     return;
   }
@@ -496,13 +526,28 @@ async function loadFiles() {
   if (typeof window.showDirectoryPicker === 'function') {
     saveAllFolderBtn.classList.remove('hidden');
   }
-  box.innerHTML = files.map(f => {
+  const totalBytes = cachedFiles.reduce((a, b) => a + b.size, 0);
+  filesSummary.textContent = `(${cachedFiles.length} items, ${formatBytes(totalBytes)})`;
+
+  const q = fileFilterInput.value.trim().toLowerCase();
+  const filtered = q ? cachedFiles.filter(f => f.name.toLowerCase().includes(q)) : cachedFiles;
+  if (!filtered.length) {
+    box.innerHTML = `<div class="subtitle">No files matching "${escapeHtml(fileFilterInput.value)}".</div>`;
+    return;
+  }
+  const cap = 300;
+  const visible = filtered.slice(0, cap);
+  let html = visible.map(f => {
     const encodedPath = f.name.split('/').map(encodeURIComponent).join('/');
     const delBtn = isLoopbackClient
       ? `<button class="btn btn-small btn-danger delete-file-btn" type="button" data-path="${encodedPath}">Delete</button>`
       : '';
     return `<div class="list-item"><span>${escapeHtml(f.name)} <span class="subtitle">(${formatBytes(f.size)})</span></span><div class="btn-row" style="margin-top:0"><a class="btn btn-small" href="/api/files/${encodedPath}" download>Download</a>${delBtn}</div></div>`;
   }).join('');
+  if (filtered.length > cap) {
+    html += `<div class="subtitle" style="padding:6px">Showing first ${cap} of ${filtered.length} matching files — type to filter, or use Download All (.zip) / Save All to Folder...</div>`;
+  }
+  box.innerHTML = html;
 }
 
 async function saveAllToPickedFolder() {
@@ -513,35 +558,52 @@ async function saveAllToPickedFolder() {
     progressFill.style.background = '';
     const totalBytes = cachedFiles.reduce((a, b) => a + b.size, 0) || 1;
     let doneBytes = 0;
+    let nextIdx = 0;
     const started = performance.now();
+    const dirPromiseCache = new Map([['', Promise.resolve(rootHandle)]]);
 
-    for (let i = 0; i < cachedFiles.length; i++) {
-      const f = cachedFiles[i];
-      const parts = f.name.split('/').filter(Boolean);
-      if (!parts.length) continue;
-      progressLabel.textContent = `Saving ${f.name} (${i + 1}/${cachedFiles.length})...`;
-      let dir = rootHandle;
-      for (let j = 0; j < parts.length - 1; j++) {
-        dir = await dir.getDirectoryHandle(parts[j], { create: true });
+    const getOrCreateDir = parts => {
+      if (!parts.length) return dirPromiseCache.get('');
+      const key = parts.join('/');
+      if (!dirPromiseCache.has(key)) {
+        const parentPromise = getOrCreateDir(parts.slice(0, -1));
+        dirPromiseCache.set(
+          key,
+          parentPromise.then(p => p.getDirectoryHandle(parts[parts.length - 1], { create: true }))
+        );
       }
-      const fileHandle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-      const writable = await fileHandle.createWritable();
-      const encoded = f.name.split('/').map(encodeURIComponent).join('/');
-      const resp = await fetch(`/api/files/${encoded}`);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${f.name}`);
-      if (resp.body && typeof resp.body.pipeTo === 'function') {
-        await resp.body.pipeTo(writable);
-      } else {
-        await writable.write(await resp.arrayBuffer());
-        await writable.close();
+      return dirPromiseCache.get(key);
+    };
+
+    const workers = Math.min(4, cachedFiles.length);
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (true) {
+        const i = nextIdx++;
+        if (i >= cachedFiles.length) break;
+        const f = cachedFiles[i];
+        const parts = f.name.split('/').filter(Boolean);
+        if (!parts.length) continue;
+        progressLabel.textContent = `Saving ${f.name} (${i + 1}/${cachedFiles.length})...`;
+        const dir = await getOrCreateDir(parts.slice(0, -1));
+        const fileHandle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+        const writable = await fileHandle.createWritable();
+        const encoded = f.name.split('/').map(encodeURIComponent).join('/');
+        const resp = await fetch(`/api/files/${encoded}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${f.name}`);
+        if (resp.body && typeof resp.body.pipeTo === 'function') {
+          await resp.body.pipeTo(writable);
+        } else {
+          await writable.write(await resp.arrayBuffer());
+          await writable.close();
+        }
+        doneBytes += f.size;
+        const pct = Math.min(100, (doneBytes / totalBytes) * 100);
+        const sec = Math.max(0.01, (performance.now() - started) / 1000);
+        progressFill.style.width = `${pct.toFixed(1)}%`;
+        progressSpeed.textContent = `${((doneBytes / (1024 * 1024)) / sec).toFixed(1)} MB/s`;
+        progressBytes.textContent = `${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}`;
       }
-      doneBytes += f.size;
-      const pct = Math.min(100, (doneBytes / totalBytes) * 100);
-      const sec = Math.max(0.01, (performance.now() - started) / 1000);
-      progressFill.style.width = `${pct.toFixed(1)}%`;
-      progressSpeed.textContent = `${((doneBytes / (1024 * 1024)) / sec).toFixed(1)} MB/s`;
-      progressBytes.textContent = `${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}`;
-    }
+    }));
     progressFill.style.width = '100%';
     progressLabel.textContent = `Saved ${cachedFiles.length} file(s) to selected folder.`;
   } catch (err) {

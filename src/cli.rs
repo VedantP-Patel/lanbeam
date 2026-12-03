@@ -58,7 +58,7 @@ pub enum Commands {
         /// QUIC congestion control algorithm
         #[arg(long, value_enum, default_value_t = CongestionMode::Cubic)]
         cc: CongestionMode,
-        /// Number of parallel QUIC connections (auto: 4 for >=64 MiB, else 1)
+        /// Number of parallel QUIC connections (auto: 6 for >=64 MiB, else 1)
         #[arg(long)]
         conns: Option<usize>,
     },
@@ -132,7 +132,7 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = CongestionMode::Cubic)]
         cc: CongestionMode,
         /// Number of parallel QUIC connections
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 6)]
         conns: usize,
     },
 }

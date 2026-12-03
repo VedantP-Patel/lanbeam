@@ -22,11 +22,20 @@ pub enum CongestionMode {
     Bbr,
 }
 
+pub const ALPN_V4: &[u8] = b"lanbeam/4";
 pub const ALPN_V3: &[u8] = b"lanbeam/3";
 pub const ALPN_V2: &[u8] = b"lanbeam/2";
 pub const ALPN_V1: &[u8] = b"lanbeam/1";
 pub const ALPN_BENCH_V2: &[u8] = b"lanbeam/bench-v2";
 pub const ALPN_BENCH: &[u8] = b"lanbeam/bench-v1";
+
+/// Returns `true` if the QUIC connection negotiated the `lanbeam/4` on-demand striped protocol.
+pub fn negotiated_v4(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol)
+        .is_some_and(|p| p == ALPN_V4)
+}
 
 /// Returns `true` if the QUIC connection negotiated the `lanbeam/3` multi-connection striped protocol.
 pub fn negotiated_v3(conn: &Connection) -> bool {
@@ -70,16 +79,18 @@ pub fn build_tuned_transport(cc: CongestionMode) -> Arc<TransportConfig> {
     cfg.send_window(128 * 1024 * 1024);
     cfg.send_fairness(false);
     cfg.initial_mtu(1452);
-    cfg.initial_rtt(Duration::from_millis(5));
+    cfg.initial_rtt(Duration::from_millis(2));
+    cfg.packet_threshold(6);
+    cfg.enable_segmentation_offload(true);
 
     let mut mtu_cfg = MtuDiscoveryConfig::default();
     mtu_cfg.upper_bound(8942);
     cfg.mtu_discovery_config(Some(mtu_cfg));
 
     let mut ack_cfg = AckFrequencyConfig::default();
-    ack_cfg.ack_eliciting_threshold(VarInt::from_u32(8));
+    ack_cfg.ack_eliciting_threshold(VarInt::from_u32(16));
     ack_cfg.max_ack_delay(Some(Duration::from_millis(2)));
-    ack_cfg.reordering_threshold(VarInt::from_u32(4));
+    ack_cfg.reordering_threshold(VarInt::from_u32(8));
     cfg.ack_frequency_config(Some(ack_cfg));
 
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
@@ -88,7 +99,9 @@ pub fn build_tuned_transport(cc: CongestionMode) -> Arc<TransportConfig> {
     }
     match cc {
         CongestionMode::Cubic => {
-            cfg.congestion_controller_factory(Arc::new(CubicConfig::default()));
+            let mut cubic = CubicConfig::default();
+            cubic.initial_window(512 * 1024);
+            cfg.congestion_controller_factory(Arc::new(cubic));
         }
         CongestionMode::Bbr => {
             cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
@@ -119,15 +132,26 @@ pub fn create_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<UdpSock
     Ok(sock.into())
 }
 
+/// Prioritizes hardware-accelerated AES-128-GCM-SHA256 (10 rounds vs 14 in AES-256) for TLS 1.3 QUIC.
+fn lanbeam_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    Arc::new(provider)
+}
+
 fn build_server_config(identity: &NodeIdentity, cc: CongestionMode) -> Result<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(lanbeam_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| LanBeamError::Protocol(format!("tls server config: {e}")))?
         .with_no_client_auth()
         .with_single_cert(vec![identity.cert_der.clone()], identity.private_key())
         .map_err(|e| LanBeamError::Protocol(format!("tls cert load: {e}")))?;
     tls_cfg.alpn_protocols = vec![
+        ALPN_V4.to_vec(),
         ALPN_V3.to_vec(),
         ALPN_V2.to_vec(),
         ALPN_V1.to_vec(),
@@ -148,9 +172,8 @@ fn build_client_config(
     alpns: Vec<Vec<u8>>,
 ) -> Result<ClientConfig> {
     let verifier = Arc::new(FingerprintVerifier::new(expected_fp));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(lanbeam_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| LanBeamError::Protocol(format!("tls client config: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -303,7 +326,12 @@ pub async fn connect_to_peer(
         local_bind_ip,
         expected_fp,
         cc,
-        vec![ALPN_V3.to_vec(), ALPN_V2.to_vec(), ALPN_V1.to_vec()],
+        vec![
+            ALPN_V4.to_vec(),
+            ALPN_V3.to_vec(),
+            ALPN_V2.to_vec(),
+            ALPN_V1.to_vec(),
+        ],
     )
     .await
 }
@@ -407,7 +435,12 @@ pub async fn connect_with_fallback(
         quic_port,
         expected_fp,
         cc,
-        vec![ALPN_V3.to_vec(), ALPN_V2.to_vec(), ALPN_V1.to_vec()],
+        vec![
+            ALPN_V4.to_vec(),
+            ALPN_V3.to_vec(),
+            ALPN_V2.to_vec(),
+            ALPN_V1.to_vec(),
+        ],
     )
     .await
 }

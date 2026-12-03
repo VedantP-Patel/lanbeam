@@ -11,6 +11,8 @@ use crate::error::{LanBeamError, Result};
 pub const SMALL_FILE_THRESHOLD: u64 = 256 * 1024;
 /// Maximum uncompressed payload per micro-bundle (4 MiB).
 pub const MICRO_BUNDLE_TARGET_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum file count per micro-bundle so thousands of tiny files fan out across all parallel workers.
+pub const MICRO_BUNDLE_MAX_FILES: usize = 128;
 
 /// Conflict resolution strategy when destination file already exists with different content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

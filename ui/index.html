@@ -80,7 +80,7 @@
 
     <section class="card">
       <div class="card-head">
-        <h2>Received &amp; Shared Files</h2>
+        <h2>Received &amp; Shared Files <span id="filesSummary" class="subtitle"></span></h2>
         <div class="btn-row" style="margin-top:0">
           <button id="saveAllFolderBtn" class="btn btn-small hidden" type="button">Save All to Folder...</button>
           <a id="downloadZipBtn" href="/api/download-zip" class="btn btn-small hidden" download>Download All (.zip)</a>
@@ -94,7 +94,10 @@
           <code id="outDirValue">...</code>
           <button id="changeFolderBtn" class="btn btn-small" type="button">Change Folder...</button>
         </div>
-        <span id="spaceBadge" class="badge badge-lan">Checking disk...</span>
+        <div class="folder-tools">
+          <input id="fileFilterInput" type="search" class="filter-input" placeholder="Filter files..." />
+          <span id="spaceBadge" class="badge badge-lan">Checking disk...</span>
+        </div>
       </div>
       <div id="filesList" class="list-box">No files yet.</div>
     </section>

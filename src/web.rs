@@ -13,6 +13,7 @@ use bytes::Bytes;
 use futures_util::TryStreamExt;
 use qrcode::QrCode;
 use qrcode::render::svg;
+use rayon::prelude::*;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
@@ -728,6 +729,9 @@ async fn api_set_out_dir(
                 "Path is not a directory",
             ));
         }
+        let probe_file = to_extended_path(&cand_c.join(".lanbeam.writecheck"));
+        std::fs::write(&probe_file, b"ok")?;
+        let _ = std::fs::remove_file(&probe_file);
         let (avail, fat32) = disk_status(&cand_c)?;
         if persist {
             let _ = save_saved_out_dir(&cand_c);
@@ -744,6 +748,25 @@ async fn api_set_out_dir(
         available_bytes: avail,
         is_fat32: fat32,
     }))
+}
+
+/// Removes an unfinished `.lanbeam.part` file if an upload handler future is cancelled/dropped mid-stream.
+struct PartFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartFileCleanupGuard {
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(to_extended_path(&p));
+        }
+    }
 }
 
 async fn api_upload_raw(
@@ -794,6 +817,10 @@ async fn api_upload_raw(
     let buf_cap = content_len_hint.clamp(8 * 1024, 1024 * 1024);
 
     let part_path = PathBuf::from(format!("{}.lanbeam.part", final_path.display()));
+    // Guard MUST be declared BEFORE `writer` so reverse-declaration Drop closes the File handle first!
+    let mut cleanup_guard = PartFileCleanupGuard {
+        path: Some(part_path.clone()),
+    };
     let file = tokio::fs::File::create(to_extended_path(&part_path))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -804,33 +831,22 @@ async fn api_upload_raw(
         .into_data_stream()
         .map_err(|e| io::Error::other(e.to_string()));
     let mut reader = StreamReader::new(stream);
-    let copy_res = tokio::io::copy(&mut reader, &mut writer).await;
-    let written = match copy_res {
-        Ok(n) => {
-            if let Err(e) = writer.flush().await {
-                drop(writer);
-                let _ = tokio::fs::remove_file(to_extended_path(&part_path)).await;
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-            }
-            drop(writer);
-            n
-        }
-        Err(e) => {
-            drop(writer);
-            let _ = tokio::fs::remove_file(to_extended_path(&part_path)).await;
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-        }
-    };
+    let written = tokio::io::copy(&mut reader, &mut writer)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    drop(writer);
 
     let final_clone = final_path.clone();
     let part_clone = part_path.clone();
-    if let Err(e) = tokio::task::spawn_blocking(move || rename_with_retry(&part_clone, &final_clone))
+    tokio::task::spawn_blocking(move || rename_with_retry(&part_clone, &final_clone))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    {
-        let _ = tokio::fs::remove_file(to_extended_path(&part_path)).await;
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-    }
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    cleanup_guard.disarm();
 
     let _ = st.progress_tx.send(TransferProgress {
         direction: "browser-upload".into(),
@@ -843,6 +859,33 @@ async fn api_upload_raw(
     });
 
     Ok(StatusCode::OK)
+}
+
+fn reserve_bundle_path(
+    target: &std::path::Path,
+    reserved: &mut std::collections::HashSet<PathBuf>,
+) -> PathBuf {
+    let mut cand = target.to_path_buf();
+    if !to_extended_path(&cand).exists() && reserved.insert(cand.clone()) {
+        return cand;
+    }
+    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = target
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = target
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut idx = 1usize;
+    loop {
+        cand = parent.join(format!("{stem} ({idx}){ext}"));
+        if !to_extended_path(&cand).exists() && reserved.insert(cand.clone()) {
+            return cand;
+        }
+        idx += 1;
+    }
 }
 
 /// Receives a packed binary batch of small `< 256 KiB` browser uploads:
@@ -864,7 +907,8 @@ async fn api_upload_bundle(
             let mut cursor = 0usize;
             let raw = body.as_ref();
             let mut entries: Vec<(PathBuf, &[u8])> = Vec::new();
-            let mut skip = std::collections::HashSet::new();
+            let mut reserved = std::collections::HashSet::new();
+            let mut created_dirs = std::collections::HashSet::new();
 
             while cursor < raw.len() {
                 if cursor + 2 > raw.len() {
@@ -891,28 +935,26 @@ async fn api_upload_bundle(
                 if cursor + file_len > raw.len() {
                     return Err((StatusCode::BAD_REQUEST, "Truncated payload in bundle".into()));
                 }
-                let final_path = resolve_conflict_path(
-                    &out_dir.join(&safe_rel),
-                    ConflictPolicy::Rename,
-                    &mut skip,
-                    0,
-                )
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let final_path = reserve_bundle_path(&out_dir.join(&safe_rel), &mut reserved);
+                if let Some(parent) = final_path.parent()
+                    && created_dirs.insert(parent.to_path_buf())
+                {
+                    std::fs::create_dir_all(to_extended_path(parent))
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
                 entries.push((final_path, &raw[cursor..cursor + file_len]));
                 cursor += file_len;
             }
 
-            let mut total_written = 0u64;
-            for (final_path, data) in &entries {
-                if let Some(parent) = final_path.parent() {
-                    std::fs::create_dir_all(to_extended_path(parent))
-                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                }
-                std::fs::write(to_extended_path(final_path), data)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                total_written += data.len() as u64;
-            }
-            Ok((entries.len(), total_written))
+            let count = entries.len();
+            let total_written: u64 = entries.iter().map(|(_, d)| d.len() as u64).sum();
+            entries
+                .par_iter()
+                .try_for_each(|(final_path, data)| {
+                    std::fs::write(to_extended_path(final_path), data)
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                })?;
+            Ok((count, total_written))
         })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
@@ -1022,7 +1064,7 @@ async fn api_send_peer(
         match connect_with_fallback(&routes, qport, fp, CongestionMode::Cubic).await {
             Ok((chosen_ip, ep, conn)) => {
                 let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
-                let conns = if total_bytes >= 64 * 1024 * 1024 { 4 } else { 1 };
+                let conns = if total_bytes >= 64 * 1024 * 1024 { 6 } else { 1 };
                 let target = StripeTarget {
                     peer_ip: chosen_ip,
                     local_bind_ip,
@@ -1086,8 +1128,8 @@ async fn api_bench_peer(
     if routes.is_empty() {
         return Err((StatusCode::BAD_GATEWAY, "No reachable IP for peer".to_string()));
     }
-    let mb = req.mb.unwrap_or(256).clamp(16, 1024);
-    let conns = req.conns.unwrap_or(4).clamp(1, 8);
+    let mb = req.mb.unwrap_or(128).clamp(16, 1024);
+    let conns = req.conns.unwrap_or(6).clamp(1, 8);
     let fp = peer.fingerprint_bytes();
     let qport = peer.quic_port;
     let (chosen_ip, ep, conn) = connect_with_alpn_fallback(
@@ -1436,5 +1478,73 @@ mod tests {
         assert!(cd_eocd.windows(4).any(|w| w == 0x0606_4b50u32.to_le_bytes()));
         assert!(cd_eocd.windows(4).any(|w| w == 0x0706_4b50u32.to_le_bytes()));
         assert!(cd_eocd.windows(4).any(|w| w == 0x0605_4b50u32.to_le_bytes()));
+    }
+
+    #[test]
+    fn upload_raw_drop_guard_cleans_part_on_abort() {
+        let dir = std::env::temp_dir().join("lanbeam_part_drop_guard_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("aborted.bin.lanbeam.part");
+        std::fs::write(&part, b"partial-data").unwrap();
+        {
+            let _guard = PartFileCleanupGuard {
+                path: Some(part.clone()),
+            };
+        }
+        assert!(!part.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upload_bundle_deduplicates_collisions_and_set_dir_checks_writability() {
+        let base = std::env::temp_dir().join("lanbeam_v05_web_checks");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (ptx, _) = broadcast::channel(8);
+        let state = WebState {
+            out_dir: Arc::new(RwLock::new(dir.clone())),
+            persist_out_dir: false,
+            web_port: 8080,
+            quic_port: 53319,
+            pin: "123-456".into(),
+            registry: PeerRegistry::new(),
+            progress_tx: ptx,
+            snippets: Arc::new(RwLock::new(Vec::new())),
+        };
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345));
+
+        // Passing an existing regular file instead of directory must fail cleanly
+        let regular_file = base.join("not_a_dir.txt");
+        std::fs::write(&regular_file, b"x").unwrap();
+        let bad_dir = api_set_out_dir(
+            ConnectInfo(local),
+            State(state.clone()),
+            Json(SetOutDirRequest {
+                path: regular_file.to_string_lossy().to_string(),
+            }),
+        )
+        .await;
+        assert!(matches!(bad_dir, Err((StatusCode::BAD_REQUEST, _))));
+
+        // Same path appearing twice in a single bundle must rename instead of overwriting
+        let mut bundle = Vec::new();
+        for payload in [b"first" as &[u8], b"second"] {
+            let p = "dup.txt";
+            bundle.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            bundle.extend_from_slice(p.as_bytes());
+            bundle.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            bundle.extend_from_slice(payload);
+        }
+        let res = api_upload_bundle(State(state), Bytes::from(bundle))
+            .await
+            .unwrap();
+        assert_eq!(res.0.files, 2);
+        assert_eq!(std::fs::read(dir.join("dup.txt")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dir.join("dup (1).txt")).unwrap(), b"second");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
