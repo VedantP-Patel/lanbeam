@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.0
+### Speed & Protocol Upgrades
+- **Multi-Connection Striped QUIC (`lanbeam/3` & `lanbeam/bench-v2`)**: Automatically stripes `>= 64 MiB` transfers (and `lanbeam bench`, configurable via `--conns`) across 4 parallel QUIC connections with session token handoff and optional ephemeral `extra_ports` fallback, while maintaining backwards compatibility with `lanbeam/2` and `lanbeam/1` peers.
+- **Zero-Copy & Parallel CPU Pipeline**: Replaced synchronous `write_all` + buffer copies with `SendStream::write_all_chunks(Bytes)`, switched `>= 512 KiB` BLAKE3 hashing to parallel Rayon tree hashing (`blake3::Hasher::update_rayon`), and lowered the `4 MiB` adaptive chunk threshold from `1 GiB` to `256 MiB`.
+
+### Folder Selection, Upfront Disk/FAT32 Preflight & Web UI
+- **Dynamic Receive & Share Folder Selector**: Added loopback-only `POST /api/set-out-dir` backed by shared `Arc<RwLock<PathBuf>>` state and `%LOCALAPPDATA%\LANBeam\config.json` persistence when `--out` is omitted on CLI, plus **Change Folder...**, live free space, and FAT32 warning badges in the Web UI.
+- **Upfront Space & FAT32 Enforcement Everywhere**: Native QUIC now transmits exact `InsufficientSpace` / `Fat32LimitExceeded` rejection reasons over control stream; Web UI validates total & per-file sizes via `POST /api/preflight-upload` (`507 Insufficient Storage`) before uploading byte 1; and `PUT /api/upload-raw` enforces `Content-Length` pre-checks with automatic `.lanbeam.part` cleanup on error/abort.
+- **Small-File Bundle Upload, ZIP64 & Browser Folder Save**: Added packed binary `PUT /api/upload-bundle` for `< 256 KiB` browser uploads, full **ZIP64** streaming in `GET /api/download-zip`, **Save All to Folder...** (`window.showDirectoryPicker` on `127.0.0.1` / HTTPS), and 1-click **Test Speed** (`POST /api/bench-peer`) on peer cards.
+
 ## v0.3.0
 ### Performance & Architecture
 - **Persistent Pipelined QUIC Data Plane (`lanbeam/2`)**: Added dual-ALPN negotiation (`lanbeam/2` with `lanbeam/1` fallback) replacing per-chunk `open_bi()` + synchronous ACK stalls with persistent bidirectional worker streams, 4-deep sliding-window pipelining, and ordered chunk dispatch to eliminate Windows NTFS `ValidDataLength` out-of-order zero-fill amplification.

@@ -22,12 +22,16 @@ use crate::cli::{Cli, Commands};
 use crate::crypto::{NodeIdentity, generate_pin};
 use crate::discovery::{PeerRegistry, list_active_ipv4_nics, local_hostname, spawn_discovery};
 use crate::manifest::{ConflictPolicy, build_manifest};
-use crate::transfer::{TransferProgress, receive_connection, send_batch, send_benchmark};
+use crate::transfer::{
+    ReceiveOutcome, ReceiverStripeConfig, SessionRegistry, StripeTarget, TransferProgress,
+    receive_connection_with_sessions, send_batch_striped, send_benchmark_striped,
+};
 use crate::transport::{
-    ALPN_BENCH, CongestionMode, connect_with_alpn_fallback, connect_with_fallback,
-    infer_local_bind_ip, negotiated_v2, start_quic_servers,
+    ALPN_BENCH, ALPN_BENCH_V2, CongestionMode, connect_with_alpn_fallback, connect_with_fallback,
+    infer_local_bind_ip, negotiated_v2, negotiated_v3, start_quic_servers,
 };
 use crate::web::{WebState, bind_web_listener, build_router};
+use crate::win_sys::load_saved_out_dir;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -42,11 +46,12 @@ async fn main() -> anyhow::Result<()> {
         if maybe_path.exists()
             && !matches!(
                 args[1].as_str(),
-                "send" | "receive" | "web" | "peers" | "help"
+                "send" | "receive" | "web" | "peers" | "bench" | "help"
             )
         {
             let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
-            return run_send(paths, None, 53319, None, 16, false, CongestionMode::Cubic).await;
+            return run_send(paths, None, 53319, None, 16, false, CongestionMode::Cubic, None)
+                .await;
         }
     }
 
@@ -60,7 +65,8 @@ async fn main() -> anyhow::Result<()> {
             streams,
             no_compress,
             cc,
-        }) => run_send(paths, to, port, pin, streams, no_compress, cc).await,
+            conns,
+        }) => run_send(paths, to, port, pin, streams, no_compress, cc, conns).await,
         Some(Commands::Receive {
             out,
             port,
@@ -84,14 +90,16 @@ async fn main() -> anyhow::Result<()> {
             pin,
             streams,
             cc,
-        }) => run_bench(to, port, mb, pin, streams, cc).await,
+            conns,
+        }) => run_bench(to, port, mb, pin, streams, cc, conns).await,
         None => {
             // Double-click friendly default: start Web UI + QUIC receiver and open browser
-            run_web(8080, 53319, PathBuf::from("./lanbeam-received"), None, true, CongestionMode::Cubic).await
+            run_web(8080, 53319, None, None, true, CongestionMode::Cubic).await
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_send(
     paths: Vec<PathBuf>,
     to: Option<String>,
@@ -100,6 +108,7 @@ async fn run_send(
     streams: usize,
     no_compress: bool,
     cc: CongestionMode,
+    conns: Option<usize>,
 ) -> anyhow::Result<()> {
     let manifest = build_manifest(&paths)?;
     let total_files = manifest.large_files.len() + manifest.small_files.len();
@@ -201,9 +210,39 @@ async fn run_send(
         }
     });
 
+    let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
+    let effective_conns = conns
+        .unwrap_or(if manifest.total_bytes >= 64 * 1024 * 1024 { 4 } else { 1 })
+        .clamp(1, 8);
     let transfer_start = Instant::now();
-    let proto_label = if negotiated_v2(&conn) { "lanbeam/2" } else { "lanbeam/1" };
-    send_batch(&conn, &manifest, &pin_str, streams, !no_compress, Some(ptx)).await?;
+    let proto_label = if negotiated_v3(&conn) {
+        if effective_conns > 1 {
+            format!("lanbeam/3 ({effective_conns} conns)")
+        } else {
+            "lanbeam/3".to_string()
+        }
+    } else if negotiated_v2(&conn) {
+        "lanbeam/2".to_string()
+    } else {
+        "lanbeam/1".to_string()
+    };
+    send_batch_striped(
+        &conn,
+        Some(StripeTarget {
+            peer_ip: chosen_ip,
+            local_bind_ip,
+            primary_port: target_port,
+            expected_fp,
+            cc,
+            conns: effective_conns,
+        }),
+        &manifest,
+        &pin_str,
+        streams,
+        !no_compress,
+        Some(ptx),
+    )
+    .await?;
     ep.wait_idle().await;
     let _ = prog_task.await;
     let secs = transfer_start.elapsed().as_secs_f64().max(0.001);
@@ -229,6 +268,7 @@ async fn run_bench(
     pin: Option<String>,
     streams: usize,
     cc: CongestionMode,
+    conns: usize,
 ) -> anyhow::Result<()> {
     let identity = NodeIdentity::generate()?;
     let peer_id = identity.fingerprint_hex()[..12].to_string();
@@ -273,15 +313,21 @@ async fn run_bench(
         }
     };
 
-    println!("Benchmarking {}:{} ({mb} MiB synthetic, {streams} streams)...", routes[0].0, target_port);
+    println!(
+        "Benchmarking {}:{} ({mb} MiB synthetic, {streams} streams, {} conn(s))...",
+        routes[0].0,
+        target_port,
+        conns.clamp(1, 8)
+    );
     let (chosen_ip, ep, conn) = connect_with_alpn_fallback(
         &routes,
         target_port,
         expected_fp,
         cc,
-        vec![ALPN_BENCH.to_vec()],
+        vec![ALPN_BENCH_V2.to_vec(), ALPN_BENCH.to_vec()],
     )
     .await?;
+    let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
 
     let total_bytes = mb.max(1) * 1024 * 1024;
     let (ptx, mut prx) = broadcast::channel::<TransferProgress>(128);
@@ -302,7 +348,22 @@ async fn run_bench(
         }
     });
 
-    let (sent, elapsed) = send_benchmark(&conn, mb, streams, &pin_str, Some(ptx)).await?;
+    let (sent, elapsed) = send_benchmark_striped(
+        &conn,
+        Some(StripeTarget {
+            peer_ip: chosen_ip,
+            local_bind_ip,
+            primary_port: target_port,
+            expected_fp,
+            cc,
+            conns: conns.clamp(1, 8),
+        }),
+        mb,
+        streams,
+        &pin_str,
+        Some(ptx),
+    )
+    .await?;
     ep.wait_idle().await;
     prog_task.abort();
     pb.finish_and_clear();
@@ -324,10 +385,15 @@ async fn run_receive(
     cc: CongestionMode,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(&out)?;
-    let identity = NodeIdentity::generate()?;
+    let identity = Arc::new(NodeIdentity::generate()?);
     let peer_id = identity.fingerprint_hex()[..12].to_string();
     let (quic_port, mut conn_rx) = start_quic_servers(&identity, port, cc)?;
     let pin_str = pin.unwrap_or_else(generate_pin);
+    let sessions = SessionRegistry::new();
+    let stripe_cfg = ReceiverStripeConfig {
+        identity: identity.clone(),
+        cc,
+    };
 
     let registry = PeerRegistry::new();
     spawn_discovery(
@@ -352,9 +418,10 @@ async fn run_receive(
             }
             Some(conn) = conn_rx.recv() => {
                 let remote = conn.remote_address();
-                println!("\nIncoming connection from {remote}...");
                 let out_c = out.clone();
                 let pin_c = pin_str.clone();
+                let sess_c = sessions.clone();
+                let scfg_c = stripe_cfg.clone();
                 tokio::spawn(async move {
                     let (ptx, mut prx) = broadcast::channel::<TransferProgress>(128);
                     let prog_task = tokio::spawn(async move {
@@ -377,14 +444,27 @@ async fn run_receive(
                             }
                         }
                     });
-                    match receive_connection(conn, &out_c, &pin_c, conflict, Some(ptx)).await {
-                        Ok(m) => {
+                    match receive_connection_with_sessions(
+                        conn,
+                        &out_c,
+                        &pin_c,
+                        conflict,
+                        Some(ptx),
+                        sess_c,
+                        Some(scfg_c),
+                    )
+                    .await
+                    {
+                        Ok(ReceiveOutcome::Completed(m)) => {
                             let _ = prog_task.await;
-                            println!("Completed {} file(s) into {}", m.large_files.len() + m.small_files.len(), out_c.display());
+                            println!("Incoming from {remote}: completed {} file(s) into {}", m.large_files.len() + m.small_files.len(), out_c.display());
+                        }
+                        Ok(ReceiveOutcome::JoinedWorker) => {
+                            let _ = prog_task.await;
                         }
                         Err(e) => {
                             let _ = prog_task.await;
-                            eprintln!("Transfer failed: {e}");
+                            eprintln!("Transfer from {remote} failed: {e}");
                         }
                     }
                 });
@@ -397,17 +477,26 @@ async fn run_receive(
 async fn run_web(
     preferred_web_port: u16,
     preferred_quic_port: u16,
-    out: PathBuf,
+    out: Option<PathBuf>,
     pin: Option<String>,
     open_browser: bool,
     cc: CongestionMode,
 ) -> anyhow::Result<()> {
-    std::fs::create_dir_all(&out)?;
-    let identity = NodeIdentity::generate()?;
+    let persist_out_dir = out.is_none();
+    let initial_out = out
+        .or_else(load_saved_out_dir)
+        .unwrap_or_else(|| PathBuf::from("./lanbeam-received"));
+    std::fs::create_dir_all(&initial_out)?;
+    let identity = Arc::new(NodeIdentity::generate()?);
     let peer_id = identity.fingerprint_hex()[..12].to_string();
     let (quic_port, mut conn_rx) = start_quic_servers(&identity, preferred_quic_port, cc)?;
     let (listener, web_port) = bind_web_listener(preferred_web_port).await?;
     let pin_str = pin.unwrap_or_else(generate_pin);
+    let sessions = SessionRegistry::new();
+    let stripe_cfg = ReceiverStripeConfig {
+        identity: identity.clone(),
+        cc,
+    };
 
     let registry = PeerRegistry::new();
     spawn_discovery(
@@ -419,8 +508,10 @@ async fn run_web(
     );
 
     let (progress_tx, _) = broadcast::channel::<TransferProgress>(128);
+    let shared_out = Arc::new(RwLock::new(initial_out.clone()));
     let state = WebState {
-        out_dir: out.clone(),
+        out_dir: shared_out.clone(),
+        persist_out_dir,
         web_port,
         quic_port,
         pin: pin_str.clone(),
@@ -435,7 +526,7 @@ async fn run_web(
     println!("  Web UI:      http://127.0.0.1:{web_port}");
     println!("  QUIC Port:   {quic_port}");
     println!("  Pairing PIN: {pin_str}");
-    println!("  Output Dir:  {}", out.display());
+    println!("  Output Dir:  {}", initial_out.display());
     print_local_nics(Some(web_port));
     println!("  Press Ctrl+C to stop.");
 
@@ -444,15 +535,29 @@ async fn run_web(
         let _ = open::that(url);
     }
 
-    let out_clone = out.clone();
+    let out_clone = shared_out.clone();
     let pin_clone = pin_str.clone();
+    let sess_clone = sessions.clone();
     tokio::spawn(async move {
         while let Some(conn) = conn_rx.recv().await {
-            let o = out_clone.clone();
+            let out_lock = out_clone.clone();
             let p = pin_clone.clone();
             let ptx = progress_tx.clone();
+            let s = sess_clone.clone();
+            let scfg = stripe_cfg.clone();
             tokio::spawn(async move {
-                if let Err(e) = receive_connection(conn, &o, &p, ConflictPolicy::Rename, Some(ptx)).await {
+                let o = out_lock.read().await.clone();
+                if let Err(e) = receive_connection_with_sessions(
+                    conn,
+                    &o,
+                    &p,
+                    ConflictPolicy::Rename,
+                    Some(ptx),
+                    s,
+                    Some(scfg),
+                )
+                .await
+                {
                     eprintln!("QUIC receive error: {e}");
                 }
             });

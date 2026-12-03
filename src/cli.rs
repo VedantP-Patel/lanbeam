@@ -58,6 +58,9 @@ pub enum Commands {
         /// QUIC congestion control algorithm
         #[arg(long, value_enum, default_value_t = CongestionMode::Cubic)]
         cc: CongestionMode,
+        /// Number of parallel QUIC connections (auto: 4 for >=64 MiB, else 1)
+        #[arg(long)]
+        conns: Option<usize>,
     },
 
     /// Receive files over QUIC from a sender on the LAN / Direct Ethernet
@@ -87,9 +90,9 @@ pub enum Commands {
         /// Preferred QUIC listen port
         #[arg(long, default_value_t = 53319)]
         quic_port: u16,
-        /// Output directory for received/uploaded files
-        #[arg(short, long, default_value = "./lanbeam-received")]
-        out: PathBuf,
+        /// Output directory for received/uploaded files (defaults to saved folder or ./lanbeam-received)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
         /// Pairing PIN for native QUIC peers (auto-generated if omitted)
         #[arg(long)]
         pin: Option<String>,
@@ -128,5 +131,8 @@ pub enum Commands {
         /// QUIC congestion control algorithm
         #[arg(long, value_enum, default_value_t = CongestionMode::Cubic)]
         cc: CongestionMode,
+        /// Number of parallel QUIC connections
+        #[arg(long, default_value_t = 4)]
+        conns: usize,
     },
 }

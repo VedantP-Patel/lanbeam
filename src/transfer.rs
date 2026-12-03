@@ -1,23 +1,29 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use quinn::{Connection, RecvStream, SendStream};
+use bytes::Bytes;
+use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore, broadcast};
 use tokio::task::JoinSet;
 
-use crate::crypto::{PakeReceiver, PakeSender};
+use crate::crypto::{NodeIdentity, PakeReceiver, PakeSender};
 use crate::error::{LanBeamError, Result};
 use crate::manifest::{
     ConflictPolicy, FileMeta, MICRO_BUNDLE_TARGET_BYTES, TransferManifest, adaptive_lz4_compress,
     sanitize_rel_path,
 };
-use crate::transport::{negotiated_bench, negotiated_v2};
+use crate::transport::{
+    ALPN_BENCH_V2, ALPN_V3, CongestionMode, ExtraQuicEndpoints, bind_extra_quic_endpoints,
+    connect_to_peer_with_alpn, negotiated_bench, negotiated_bench_v2, negotiated_v2,
+    negotiated_v3,
+};
 use crate::win_sys::{
     TransferPowerAndTimerGuard, check_disk_limits, open_sequential_read, rename_with_retry,
     to_extended_path,
@@ -28,12 +34,105 @@ type PreparedChunk = (Vec<u8>, [u8; 32], Option<Vec<u8>>);
 const LANE_LARGE_CHUNK: u8 = 1;
 const LANE_MICRO_BUNDLE: u8 = 2;
 const FRAME_EOF: u8 = 0xFF;
+const MAGIC_JOIN: u8 = 0xFE;
+const RAYON_BLAKE3_THRESHOLD: usize = 512 * 1024;
 const V2_INFLIGHT_PER_STREAM: usize = 4;
 const LZ4_CIRCUIT_BREAKER_LIMIT: u8 = 3;
 const STATE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const STATE_FLUSH_CHUNKS: u32 = 32;
 const MAX_CHUNK_WIRE_LEN: usize = 16 * 1024 * 1024;
 const MAX_BUNDLE_WIRE_LEN: usize = 16 * 1024 * 1024;
+
+/// Computes BLAKE3 using Rayon parallel tree hashing for large chunks (`>= 512 KiB`).
+#[inline]
+fn fast_blake3(data: &[u8]) -> [u8; 32] {
+    if data.len() >= RAYON_BLAKE3_THRESHOLD {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(data);
+        *hasher.finalize().as_bytes()
+    } else {
+        *blake3::hash(data).as_bytes()
+    }
+}
+
+/// Parameters for dialing secondary QUIC striping connections (`lanbeam/3` or `lanbeam/bench-v2`).
+#[derive(Clone, Debug)]
+pub struct StripeTarget {
+    pub peer_ip: Ipv4Addr,
+    pub local_bind_ip: Option<Ipv4Addr>,
+    pub primary_port: u16,
+    pub expected_fp: Option<[u8; 32]>,
+    pub cc: CongestionMode,
+    pub conns: usize,
+}
+
+/// Optional configuration allowing the receiver to bind ephemeral extra UDP sockets for `lanbeam/3`.
+#[derive(Clone)]
+pub struct ReceiverStripeConfig {
+    pub identity: Arc<NodeIdentity>,
+    pub cc: CongestionMode,
+}
+
+/// Outcome reported by [`receive_connection_with_sessions`].
+#[derive(Debug)]
+pub enum ReceiveOutcome {
+    Completed(TransferManifest),
+    JoinedWorker,
+}
+
+/// Shared registry routing secondary QUIC striping connections to active primary transfer sessions.
+#[derive(Default)]
+pub struct SessionRegistry {
+    active: std::sync::Mutex<HashMap<[u8; 16], tokio::sync::mpsc::Sender<Connection>>>,
+}
+
+impl SessionRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn register(
+        self: &Arc<Self>,
+    ) -> (
+        [u8; 16],
+        tokio::sync::mpsc::Receiver<Connection>,
+        SessionGuard,
+    ) {
+        let mut token = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        self.active.lock().unwrap().insert(token, tx);
+        (
+            token,
+            rx,
+            SessionGuard {
+                registry: Arc::clone(self),
+                token,
+            },
+        )
+    }
+
+    fn get(&self, token: &[u8; 16]) -> Option<tokio::sync::mpsc::Sender<Connection>> {
+        self.active.lock().unwrap().get(token).cloned()
+    }
+}
+
+struct SessionGuard {
+    registry: Arc<SessionRegistry>,
+    token: [u8; 16],
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.registry.active.lock().unwrap().remove(&self.token);
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionStripeInfo {
+    session_token: [u8; 16],
+    extra_ports: Vec<u16>,
+}
 
 /// Live progress update emitted for CLI bars and Web UI WebSockets.
 #[derive(Debug, Clone, Serialize)]
@@ -224,11 +323,23 @@ async fn read_framed<T: for<'de> Deserialize<'de>>(
     recv: &mut RecvStream,
     max_bytes: usize,
 ) -> Result<T> {
-    let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf)
+    let mut first = [0u8; 1];
+    recv.read_exact(&mut first)
         .await
         .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-    let len = u32::from_be_bytes(len_buf) as usize;
+    read_framed_with_first_byte(recv, first[0], max_bytes).await
+}
+
+async fn read_framed_with_first_byte<T: for<'de> Deserialize<'de>>(
+    recv: &mut RecvStream,
+    first_byte: u8,
+    max_bytes: usize,
+) -> Result<T> {
+    let mut rest3 = [0u8; 3];
+    recv.read_exact(&mut rest3)
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+    let len = u32::from_be_bytes([first_byte, rest3[0], rest3[1], rest3[2]]) as usize;
     if len > max_bytes {
         return Err(LanBeamError::Protocol(format!(
             "framed message {len} exceeds limit {max_bytes}"
@@ -240,6 +351,203 @@ async fn read_framed<T: for<'de> Deserialize<'de>>(
         .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
     bincode::deserialize(&buf)
         .map_err(|e| LanBeamError::Protocol(format!("deserialize failed: {e}")))
+}
+
+async fn connect_secondary_connections(
+    stripe: &StripeTarget,
+    info: &SessionStripeInfo,
+    alpn: Vec<u8>,
+) -> (Vec<Endpoint>, Vec<Connection>) {
+    let target_extra = stripe.conns.clamp(1, 8).saturating_sub(1);
+    if target_extra == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut set = JoinSet::new();
+    for idx in 0..target_extra {
+        let target = stripe.clone();
+        let token = info.session_token;
+        let extra_port = info.extra_ports.get(idx).copied();
+        let alpn_c = alpn.clone();
+        set.spawn(async move {
+            let mut joined: Option<(Endpoint, Connection)> = None;
+            if let Some(ep_port) = extra_port
+                && let Ok(Ok(pair)) = tokio::time::timeout(
+                    Duration::from_millis(900),
+                    connect_to_peer_with_alpn(
+                        target.peer_ip,
+                        ep_port,
+                        target.local_bind_ip,
+                        target.expected_fp,
+                        target.cc,
+                        vec![alpn_c.clone()],
+                    ),
+                )
+                .await
+            {
+                joined = Some(pair);
+            }
+            let (ep, conn) = match joined {
+                Some(pair) => pair,
+                None => {
+                    connect_to_peer_with_alpn(
+                        target.peer_ip,
+                        target.primary_port,
+                        target.local_bind_ip,
+                        target.expected_fp,
+                        target.cc,
+                        vec![alpn_c],
+                    )
+                    .await
+                    .ok()?
+                }
+            };
+            let (mut send, mut recv) = conn.open_bi().await.ok()?;
+            let mut join_msg = [0u8; 17];
+            join_msg[0] = MAGIC_JOIN;
+            join_msg[1..17].copy_from_slice(&token);
+            send.write_all(&join_msg).await.ok()?;
+            let _ = send.finish();
+            let mut ack = [0u8; 1];
+            match tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await {
+                Ok(Ok(())) if ack[0] == 1 => Some((ep, conn)),
+                _ => {
+                    conn.close(0u32.into(), b"join-failed");
+                    None
+                }
+            }
+        });
+    }
+
+    let mut eps = Vec::with_capacity(target_extra);
+    let mut conns = Vec::with_capacity(target_extra);
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((ep, conn))) = res {
+            eps.push(ep);
+            conns.push(conn);
+        }
+    }
+    (eps, conns)
+}
+
+struct StripeSessionReceiver {
+    stripe_info: SessionStripeInfo,
+    stream_rx: tokio::sync::mpsc::Receiver<(SendStream, RecvStream)>,
+    _session_guard: Option<SessionGuard>,
+    _extra_endpoints: Option<ExtraQuicEndpoints>,
+    joined_conns: Arc<std::sync::Mutex<Vec<Connection>>>,
+    _forwarders: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for StripeSessionReceiver {
+    fn drop(&mut self) {
+        for h in self._forwarders.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+fn spawn_stream_forwarder(
+    conn: Connection,
+    tx: tokio::sync::mpsc::Sender<(SendStream, RecvStream)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(pair) = conn.accept_bi().await {
+            if tx.send(pair).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn setup_stripe_session(
+    primary_conn: &Connection,
+    multi_conn_enabled: bool,
+    sessions: &Arc<SessionRegistry>,
+    stripe_cfg: Option<&ReceiverStripeConfig>,
+) -> StripeSessionReceiver {
+    let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(64);
+    let mut forwarders = vec![spawn_stream_forwarder(primary_conn.clone(), stream_tx.clone())];
+    let joined_conns = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    if !multi_conn_enabled {
+        return StripeSessionReceiver {
+            stripe_info: SessionStripeInfo {
+                session_token: [0u8; 16],
+                extra_ports: Vec::new(),
+            },
+            stream_rx,
+            _session_guard: None,
+            _extra_endpoints: None,
+            joined_conns,
+            _forwarders: forwarders,
+        };
+    }
+
+    let (token, mut join_rx, guard) = sessions.register();
+    let mut extra_ports = Vec::new();
+    let mut extra_endpoints = None;
+
+    if let Some(cfg) = stripe_cfg {
+        let bind_ip = match primary_conn.local_ip() {
+            Some(std::net::IpAddr::V4(ip)) => ip,
+            _ => Ipv4Addr::LOCALHOST,
+        };
+        if let Ok((eps, mut extra_rx)) = bind_extra_quic_endpoints(&cfg.identity, bind_ip, 3, cfg.cc)
+        {
+            extra_ports = eps.ports.clone();
+            extra_endpoints = Some(eps);
+            let sessions_c = sessions.clone();
+            forwarders.push(tokio::spawn(async move {
+                while let Some(extra_conn) = extra_rx.recv().await {
+                    let s_c = sessions_c.clone();
+                    tokio::spawn(async move {
+                        if let Ok((mut s0, mut r0)) = extra_conn.accept_bi().await {
+                            let mut hdr = [0u8; 17];
+                            if r0.read_exact(&mut hdr).await.is_ok() && hdr[0] == MAGIC_JOIN {
+                                let tok: [u8; 16] = hdr[1..17].try_into().unwrap();
+                                if let Some(tx) = s_c.get(&tok)
+                                    && s0.write_all(&[1u8]).await.is_ok()
+                                {
+                                    let _ = s0.finish();
+                                    let _ = tx.send(extra_conn).await;
+                                    return;
+                                }
+                            }
+                            let _ = s0.write_all(&[0u8]).await;
+                        }
+                    });
+                }
+            }));
+        }
+    }
+
+    let stream_tx_join = stream_tx;
+    let joined_c = joined_conns.clone();
+    forwarders.push(tokio::spawn(async move {
+        let mut extra_handles = Vec::new();
+        while let Some(extra_conn) = join_rx.recv().await {
+            extra_handles.push(spawn_stream_forwarder(
+                extra_conn.clone(),
+                stream_tx_join.clone(),
+            ));
+            joined_c.lock().unwrap().push(extra_conn);
+        }
+        for h in extra_handles {
+            h.abort();
+        }
+    }));
+
+    StripeSessionReceiver {
+        stripe_info: SessionStripeInfo {
+            session_token: token,
+            extra_ports,
+        },
+        stream_rx,
+        _session_guard: Some(guard),
+        _extra_endpoints: extra_endpoints,
+        joined_conns,
+        _forwarders: forwarders,
+    }
 }
 
 /// Platform-safe offset write on an independent `File` handle.
@@ -279,8 +587,23 @@ fn write_handle_at_offset(file: &File, offset: u64, data: &[u8]) -> std::io::Res
 }
 
 /// Sends a prepared `TransferManifest` over an established QUIC `Connection` using SPAKE2 + Dual-Lane streams.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn send_batch(
     conn: &Connection,
+    manifest: &TransferManifest,
+    pin: &str,
+    streams: usize,
+    compress: bool,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+) -> Result<()> {
+    send_batch_striped(conn, None, manifest, pin, streams, compress, progress_tx).await
+}
+
+/// Sends a prepared `TransferManifest`, striping data workers across `stripe.conns` QUIC connections
+/// when `lanbeam/3` is negotiated.
+pub async fn send_batch_striped(
+    conn: &Connection,
+    stripe: Option<StripeTarget>,
     manifest: &TransferManifest,
     pin: &str,
     streams: usize,
@@ -305,16 +628,39 @@ pub async fn send_batch(
 
     let acceptance: ReceiverAcceptance = read_framed(&mut ctrl_recv, 16 * 1024 * 1024).await?;
     if !acceptance.accepted {
-        return Err(LanBeamError::Rejected);
+        let reason = match read_framed::<String>(&mut ctrl_recv, 4096).await {
+            Ok(msg) if !msg.is_empty() => msg,
+            _ => return Err(LanBeamError::Rejected),
+        };
+        return Err(LanBeamError::Protocol(format!("Receiver rejected: {reason}")));
+    }
+
+    let is_v3 = negotiated_v3(conn);
+    let mut conns = vec![conn.clone()];
+    let mut extra_endpoints = Vec::new();
+    let mut extra_conns = Vec::new();
+    if is_v3 {
+        let stripe_info: SessionStripeInfo = read_framed(&mut ctrl_recv, 4096).await?;
+        if let Some(target) = stripe.as_ref()
+            && target.conns > 1
+        {
+            let (eps, joined) =
+                connect_secondary_connections(target, &stripe_info, ALPN_V3.to_vec()).await;
+            for c in &joined {
+                conns.push(c.clone());
+            }
+            extra_endpoints = eps;
+            extra_conns = joined;
+        }
     }
 
     let bytes_done = Arc::new(AtomicU64::new(0));
     let session_bytes = Arc::new(AtomicU64::new(0));
     let total_bytes = manifest.total_bytes.max(1);
 
-    if negotiated_v2(conn) {
+    if is_v3 || negotiated_v2(conn) {
         send_batch_v2(
-            conn,
+            &conns,
             manifest,
             &acceptance,
             streams,
@@ -346,6 +692,12 @@ pub async fn send_batch(
     write_framed(&mut ctrl_send, &true).await?;
     let _ = ctrl_send.finish();
     let _: bool = read_framed(&mut ctrl_recv, 64).await?;
+    for c in extra_conns {
+        c.close(0u32.into(), b"done");
+    }
+    for ep in extra_endpoints {
+        let _ = tokio::time::timeout(Duration::from_millis(500), ep.wait_idle()).await;
+    }
     conn.close(0u32.into(), b"done");
 
     let sdone = session_bytes.load(Ordering::Relaxed);
@@ -365,7 +717,7 @@ pub async fn send_batch(
 
 #[allow(clippy::too_many_arguments)]
 async fn send_batch_v2(
-    conn: &Connection,
+    conns: &[Connection],
     manifest: &TransferManifest,
     acceptance: &ReceiverAcceptance,
     streams: usize,
@@ -427,7 +779,10 @@ async fn send_batch_v2(
         return Ok(());
     }
 
-    let num_workers = streams.clamp(1, 16).min(total_work);
+    let num_workers = streams
+        .max(conns.len().min(total_work))
+        .clamp(1, 16)
+        .min(total_work);
     let large_files = Arc::new(manifest.large_files.clone());
     let large_chunks = Arc::new(large_chunks);
     let read_pools = Arc::new(read_pools);
@@ -438,8 +793,8 @@ async fn send_batch_v2(
     let buf_pool = Arc::new(BufferPool::new());
 
     let mut worker_set: JoinSet<Result<()>> = JoinSet::new();
-    for _ in 0..num_workers {
-        let conn_c = conn.clone();
+    for worker_idx in 0..num_workers {
+        let conn_c = conns[worker_idx % conns.len()].clone();
         let files_c = large_files.clone();
         let chunks_c = large_chunks.clone();
         let rpools_c = read_pools.clone();
@@ -488,7 +843,7 @@ async fn send_batch_v2(
                     let (raw_read, chunk_hash, maybe_comp) = tokio::task::spawn_blocking(
                         move || -> std::io::Result<PreparedChunk> {
                             rpool_c.read_at(offset, &mut raw)?;
-                            let hash = *blake3::hash(&raw).as_bytes();
+                            let hash = fast_blake3(&raw);
                             let comp = if try_compress {
                                 adaptive_lz4_compress(&raw)
                             } else {
@@ -508,9 +863,12 @@ async fn send_batch_v2(
                         }
                     }
 
-                    let (compressed_flag, payload_slice): (u8, &[u8]) = match &maybe_comp {
-                        Some(c) => (1u8, c.as_slice()),
-                        None => (0u8, raw_read.as_slice()),
+                    let (compressed_flag, payload_bytes): (u8, Bytes) = match maybe_comp {
+                        Some(c) => {
+                            bpool_c.release(raw_read);
+                            (1u8, Bytes::from(c))
+                        }
+                        None => (0u8, Bytes::from(raw_read)),
                     };
 
                     let mut header = [0u8; 46];
@@ -519,7 +877,7 @@ async fn send_batch_v2(
                     header[5..9].copy_from_slice(&chunk_idx.to_be_bytes());
                     header[9] = compressed_flag;
                     header[10..42].copy_from_slice(&chunk_hash);
-                    header[42..46].copy_from_slice(&(payload_slice.len() as u32).to_be_bytes());
+                    header[42..46].copy_from_slice(&(payload_bytes.len() as u32).to_be_bytes());
 
                     {
                         let mut q = pending_w.lock().unwrap();
@@ -527,13 +885,10 @@ async fn send_batch_v2(
                     }
                     permit.forget();
 
-                    send.write_all(&header)
+                    let mut chunks = [Bytes::copy_from_slice(&header), payload_bytes];
+                    send.write_all_chunks(&mut chunks)
                         .await
                         .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-                    send.write_all(payload_slice)
-                        .await
-                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-                    bpool_c.release(raw_read);
                 }
 
                 loop {
@@ -566,7 +921,7 @@ async fn send_batch_v2(
                                 out.extend_from_slice(&flen.to_be_bytes());
                                 out.extend_from_slice(&data);
                             }
-                            let hash = *blake3::hash(&out).as_bytes();
+                            let hash = fast_blake3(&out);
                             let (comp_flag, payload) = if compress {
                                 if let Some(comp) = adaptive_lz4_compress(&out) {
                                     (1u8, comp)
@@ -593,10 +948,8 @@ async fn send_batch_v2(
                     }
                     permit.forget();
 
-                    send.write_all(&header)
-                        .await
-                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-                    send.write_all(&payload)
+                    let mut chunks = [Bytes::copy_from_slice(&header), Bytes::from(payload)];
+                    send.write_all_chunks(&mut chunks)
                         .await
                         .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
                 }
@@ -1002,6 +1355,7 @@ impl Drop for ReceiveFileCtx {
 }
 
 /// Receives a transfer batch (or synthetic benchmark if `lanbeam/bench-v1` ALPN was negotiated).
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn receive_connection(
     conn: Connection,
     out_dir: &Path,
@@ -1009,25 +1363,96 @@ pub async fn receive_connection(
     conflict_policy: ConflictPolicy,
     progress_tx: Option<broadcast::Sender<TransferProgress>>,
 ) -> Result<TransferManifest> {
-    if negotiated_bench(&conn) {
-        return receive_benchmark(conn, pin, progress_tx).await;
+    match receive_connection_with_sessions(
+        conn,
+        out_dir,
+        pin,
+        conflict_policy,
+        progress_tx,
+        SessionRegistry::new(),
+        None,
+    )
+    .await?
+    {
+        ReceiveOutcome::Completed(m) => Ok(m),
+        ReceiveOutcome::JoinedWorker => Ok(TransferManifest {
+            large_files: Vec::new(),
+            small_files: Vec::new(),
+            total_bytes: 0,
+            max_single_file: 0,
+            skipped_symlinks: 0,
+        }),
     }
+}
 
+/// Receives a batch of files or handles a joined `lanbeam/3` worker connection or synthetic benchmark.
+pub async fn receive_connection_with_sessions(
+    conn: Connection,
+    out_dir: &Path,
+    pin: &str,
+    conflict_policy: ConflictPolicy,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+    sessions: Arc<SessionRegistry>,
+    stripe_cfg: Option<ReceiverStripeConfig>,
+) -> Result<ReceiveOutcome> {
     let _guard = TransferPowerAndTimerGuard::acquire();
     let start_time = Instant::now();
-    let is_v2 = negotiated_v2(&conn);
+    let is_v3 = negotiated_v3(&conn);
+    let is_pipelined = is_v3 || negotiated_v2(&conn);
+    let is_bench = negotiated_bench(&conn);
 
-    // 1. Control stream: SPAKE2 + Manifest
+    // 1. Accept first stream and distinguish secondary MAGIC_JOIN from a primary PAKE control stream
     let (mut ctrl_send, mut ctrl_recv) = conn
         .accept_bi()
         .await
         .map_err(|e| LanBeamError::Protocol(format!("accept control stream: {e}")))?;
 
-    let peer_pake_msg: Vec<u8> = read_framed(&mut ctrl_recv, 4096).await?;
+    let mut first = [0u8; 1];
+    ctrl_recv
+        .read_exact(&mut first)
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+    if first[0] == MAGIC_JOIN {
+        let mut token = [0u8; 16];
+        ctrl_recv
+            .read_exact(&mut token)
+            .await
+            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        if let Some(tx) = sessions.get(&token) {
+            ctrl_send
+                .write_all(&[1u8])
+                .await
+                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+            let _ = ctrl_send.finish();
+            tx.send(conn)
+                .await
+                .map_err(|_| LanBeamError::Protocol("transfer session already closed".into()))?;
+            return Ok(ReceiveOutcome::JoinedWorker);
+        }
+        let _ = ctrl_send.write_all(&[0u8]).await;
+        return Err(LanBeamError::Protocol("unknown session join token".into()));
+    }
+
+    let peer_pake_msg: Vec<u8> =
+        read_framed_with_first_byte(&mut ctrl_recv, first[0], 4096).await?;
     let pake = PakeReceiver::start(pin);
     write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
     let peer_tag: [u8; 32] = read_framed(&mut ctrl_recv, 64).await?;
     pake.finish_and_verify(&peer_pake_msg, &peer_tag)?;
+
+    if is_bench {
+        return receive_benchmark_after_pake(
+            conn,
+            ctrl_send,
+            ctrl_recv,
+            start_time,
+            progress_tx,
+            sessions,
+            stripe_cfg,
+        )
+        .await
+        .map(ReceiveOutcome::Completed);
+    }
 
     let manifest: TransferManifest = read_framed(&mut ctrl_recv, 32 * 1024 * 1024).await?;
 
@@ -1064,7 +1489,19 @@ pub async fn receive_connection(
         .total_bytes
         .saturating_sub(resumed_bytes)
         .saturating_sub(existing_part_bytes);
-    check_disk_limits(out_dir, remaining_space_needed, manifest.max_single_file)?;
+    if let Err(err) = check_disk_limits(out_dir, remaining_space_needed, manifest.max_single_file) {
+        let rejection = ReceiverAcceptance {
+            accepted: false,
+            completed_chunks: HashMap::new(),
+            skip_files: HashSet::new(),
+            resolved_paths: HashMap::new(),
+        };
+        let _ = write_framed(&mut ctrl_send, &rejection).await;
+        let _ = write_framed(&mut ctrl_send, &err.to_string()).await;
+        let _ = ctrl_send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_send.stopped()).await;
+        return Err(err);
+    }
 
     for (f, final_path) in planned {
         if let Some(parent) = final_path.parent() {
@@ -1153,6 +1590,12 @@ pub async fn receive_connection(
     };
     write_framed(&mut ctrl_send, &acceptance).await?;
 
+    let mut stripe_session =
+        setup_stripe_session(&conn, is_v3, &sessions, stripe_cfg.as_ref());
+    if is_v3 {
+        write_framed(&mut ctrl_send, &stripe_session.stripe_info).await?;
+    }
+
     let file_map = Arc::new(file_map);
     let rx_buf_pool = Arc::new(BufferPool::new());
     let bytes_done = Arc::new(AtomicU64::new(resumed_bytes));
@@ -1167,7 +1610,7 @@ pub async fn receive_connection(
         let _ = ctrl_done_tx.send(res);
     });
 
-    // 2. Accept parallel data streams and fail fast on worker errors
+    // 2. Accept parallel data streams across primary + secondary QUIC connections
     loop {
         tokio::select! {
             ctrl_res = &mut ctrl_done_rx => {
@@ -1177,8 +1620,10 @@ pub async fn receive_connection(
             Some(worker_res) = workers.join_next(), if !workers.is_empty() => {
                 worker_res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
             }
-            incoming = conn.accept_bi() => {
-                let (mut send, mut recv) = incoming.map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+            incoming = stripe_session.stream_rx.recv() => {
+                let Some((mut send, mut recv)) = incoming else {
+                    return Err(LanBeamError::Protocol("incoming data stream channel closed".into()));
+                };
                 let fmap = file_map.clone();
                 let bdone = bytes_done.clone();
                 let sbdone = session_bytes.clone();
@@ -1190,7 +1635,7 @@ pub async fn receive_connection(
                         let mut lane_buf = [0u8; 1];
                         match recv.read_exact(&mut lane_buf).await {
                             Ok(()) => {}
-                            Err(quinn::ReadExactError::FinishedEarly(_)) if is_v2 => {
+                            Err(quinn::ReadExactError::FinishedEarly(_)) if is_pipelined => {
                                 let _ = send.finish();
                                 return Ok(());
                             }
@@ -1198,7 +1643,7 @@ pub async fn receive_connection(
                         }
 
                         match lane_buf[0] {
-                            FRAME_EOF if is_v2 => {
+                            FRAME_EOF if is_pipelined => {
                                 let _ = send.finish();
                                 return Ok(());
                             }
@@ -1209,7 +1654,7 @@ pub async fn receive_connection(
                                     .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
                                 match process_large_chunk_frame(hdr, &mut recv, &fmap, &rpool).await {
                                     Ok((file_id, chunk_idx, raw_len, rel_path)) => {
-                                        if is_v2 {
+                                        if is_pipelined {
                                             let mut ack = [0u8; 10];
                                             ack[0] = LANE_LARGE_CHUNK;
                                             ack[1..5].copy_from_slice(&file_id.to_be_bytes());
@@ -1238,7 +1683,7 @@ pub async fn receive_connection(
                                         );
                                     }
                                     Err(e) => {
-                                        if is_v2 {
+                                        if is_pipelined {
                                             let mut ack = [0u8; 10];
                                             ack[0] = LANE_LARGE_CHUNK;
                                             let _ = send.write_all(&ack).await;
@@ -1256,7 +1701,7 @@ pub async fn receive_connection(
                                     .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
                                 match process_micro_bundle_frame(hdr, &mut recv, &fmap).await {
                                     Ok(total_written) => {
-                                        if is_v2 {
+                                        if is_pipelined {
                                             let mut ack = [0u8; 10];
                                             ack[0] = LANE_MICRO_BUNDLE;
                                             ack[9] = 1;
@@ -1283,7 +1728,7 @@ pub async fn receive_connection(
                                         );
                                     }
                                     Err(e) => {
-                                        if is_v2 {
+                                        if is_pipelined {
                                             let mut ack = [0u8; 10];
                                             ack[0] = LANE_MICRO_BUNDLE;
                                             let _ = send.write_all(&ack).await;
@@ -1297,7 +1742,7 @@ pub async fn receive_connection(
                             other => return Err(LanBeamError::Protocol(format!("unknown lane {other}"))),
                         }
 
-                        if !is_v2 {
+                        if !is_pipelined {
                             return Ok(());
                         }
                     }
@@ -1324,6 +1769,9 @@ pub async fn receive_connection(
     write_framed(&mut ctrl_send, &true).await?;
     let _ = ctrl_send.finish();
     let _ = tokio::time::timeout(Duration::from_secs(2), ctrl_send.stopped()).await;
+    for jc in stripe_session.joined_conns.lock().unwrap().drain(..) {
+        jc.close(0u32.into(), b"done");
+    }
 
     let sdone = session_bytes.load(Ordering::Relaxed);
     emit_progress(
@@ -1337,7 +1785,7 @@ pub async fn receive_connection(
         true,
         None,
     );
-    Ok(manifest)
+    Ok(ReceiveOutcome::Completed(manifest))
 }
 
 async fn process_large_chunk_frame(
@@ -1401,7 +1849,7 @@ async fn process_large_chunk_frame(
             payload
         };
 
-        let actual_hash = *blake3::hash(&raw).as_bytes();
+        let actual_hash = fast_blake3(&raw);
         if actual_hash != expected_hash {
             rpool_ret.release(raw);
             return Err(LanBeamError::IntegrityMismatch {
@@ -1486,7 +1934,7 @@ async fn process_micro_bundle_frame(
             payload
         };
 
-        let actual_hash = *blake3::hash(&raw).as_bytes();
+        let actual_hash = fast_blake3(&raw);
         if actual_hash != expected_hash {
             return Err(LanBeamError::IntegrityMismatch {
                 context: "micro-bundle".into(),
@@ -1525,8 +1973,23 @@ async fn process_micro_bundle_frame(
 }
 
 /// Runs a zero-disk synthetic QUIC throughput benchmark against a peer running `receive` or `web`.
+/// Runs a zero-disk synthetic QUIC throughput benchmark against a peer running `receive` or `web`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn send_benchmark(
     conn: &Connection,
+    total_mb: u64,
+    streams: usize,
+    pin: &str,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+) -> Result<(u64, Duration)> {
+    send_benchmark_striped(conn, None, total_mb, streams, pin, progress_tx).await
+}
+
+/// Runs a zero-disk synthetic QUIC throughput benchmark, striping across `stripe.conns`
+/// when `lanbeam/bench-v2` is negotiated.
+pub async fn send_benchmark_striped(
+    conn: &Connection,
+    stripe: Option<StripeTarget>,
     total_mb: u64,
     streams: usize,
     pin: &str,
@@ -1553,16 +2016,38 @@ pub async fn send_benchmark(
         return Err(LanBeamError::Rejected);
     }
 
+    let is_bench_v2 = negotiated_bench_v2(conn);
+    let mut conns = vec![conn.clone()];
+    let mut extra_endpoints = Vec::new();
+    let mut extra_conns = Vec::new();
+    if is_bench_v2 {
+        let stripe_info: SessionStripeInfo = read_framed(&mut ctrl_recv, 4096).await?;
+        if let Some(target) = stripe.as_ref()
+            && target.conns > 1
+        {
+            let (eps, joined) =
+                connect_secondary_connections(target, &stripe_info, ALPN_BENCH_V2.to_vec()).await;
+            for c in &joined {
+                conns.push(c.clone());
+            }
+            extra_endpoints = eps;
+            extra_conns = joined;
+        }
+    }
+
     let start_time = Instant::now();
-    let num_workers = streams.clamp(1, 16).min(total_chunks.max(1));
+    let num_workers = streams
+        .max(conns.len().min(total_chunks.max(1)))
+        .clamp(1, 16)
+        .min(total_chunks.max(1));
     let chunk_cursor = Arc::new(AtomicUsize::new(0));
     let bytes_done = Arc::new(AtomicU64::new(0));
-    let template = Arc::new(vec![0x5Au8; chunk_size]);
-    let template_hash = *blake3::hash(&template).as_bytes();
+    let template = Bytes::from(vec![0x5Au8; chunk_size]);
+    let template_hash = fast_blake3(&template);
 
     let mut worker_set: JoinSet<Result<()>> = JoinSet::new();
-    for _ in 0..num_workers {
-        let conn_c = conn.clone();
+    for worker_idx in 0..num_workers {
+        let conn_c = conns[worker_idx % conns.len()].clone();
         let cur_c = chunk_cursor.clone();
         let bdone_c = bytes_done.clone();
         let tmpl_c = template.clone();
@@ -1590,7 +2075,7 @@ pub async fn send_benchmark(
                     let hash = if len == chunk_size {
                         template_hash
                     } else {
-                        *blake3::hash(&tmpl_c[..len]).as_bytes()
+                        fast_blake3(&tmpl_c[..len])
                     };
                     let permit = inflight_w
                         .acquire()
@@ -1603,10 +2088,8 @@ pub async fn send_benchmark(
                     hdr[37..41].copy_from_slice(&(len as u32).to_be_bytes());
                     pending_w.lock().unwrap().push_back(len as u64);
                     permit.forget();
-                    send.write_all(&hdr)
-                        .await
-                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-                    send.write_all(&tmpl_c[..len])
+                    let mut chunks = [Bytes::copy_from_slice(&hdr), tmpl_c.slice(..len)];
+                    send.write_all_chunks(&mut chunks)
                         .await
                         .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
                 }
@@ -1661,31 +2144,34 @@ pub async fn send_benchmark(
     let _ = ctrl_send.finish();
     let _: bool = read_framed(&mut ctrl_recv, 64).await?;
     let elapsed = start_time.elapsed();
+    for c in extra_conns {
+        c.close(0u32.into(), b"bench-done");
+    }
+    for ep in extra_endpoints {
+        let _ = tokio::time::timeout(Duration::from_millis(500), ep.wait_idle()).await;
+    }
     conn.close(0u32.into(), b"bench-done");
     Ok((total_bytes, elapsed))
 }
 
-async fn receive_benchmark(
+async fn receive_benchmark_after_pake(
     conn: Connection,
-    pin: &str,
+    mut ctrl_send: SendStream,
+    mut ctrl_recv: RecvStream,
+    start_time: Instant,
     progress_tx: Option<broadcast::Sender<TransferProgress>>,
+    sessions: Arc<SessionRegistry>,
+    stripe_cfg: Option<ReceiverStripeConfig>,
 ) -> Result<TransferManifest> {
-    let _guard = TransferPowerAndTimerGuard::acquire();
-    let start_time = Instant::now();
-
-    let (mut ctrl_send, mut ctrl_recv) = conn
-        .accept_bi()
-        .await
-        .map_err(|e| LanBeamError::Protocol(format!("accept bench control: {e}")))?;
-
-    let peer_pake_msg: Vec<u8> = read_framed(&mut ctrl_recv, 4096).await?;
-    let pake = PakeReceiver::start(pin);
-    write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
-    let peer_tag: [u8; 32] = read_framed(&mut ctrl_recv, 64).await?;
-    pake.finish_and_verify(&peer_pake_msg, &peer_tag)?;
-
+    let is_bench_v2 = negotiated_bench_v2(&conn);
     let (total_bytes, _chunk_size): (u64, u32) = read_framed(&mut ctrl_recv, 64).await?;
     write_framed(&mut ctrl_send, &true).await?;
+
+    let mut stripe_session =
+        setup_stripe_session(&conn, is_bench_v2, &sessions, stripe_cfg.as_ref());
+    if is_bench_v2 {
+        write_framed(&mut ctrl_send, &stripe_session.stripe_info).await?;
+    }
 
     let (ctrl_done_tx, mut ctrl_done_rx) = tokio::sync::oneshot::channel::<Result<()>>();
     tokio::spawn(async move {
@@ -1706,8 +2192,10 @@ async fn receive_benchmark(
             Some(wres) = workers.join_next(), if !workers.is_empty() => {
                 wres.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
             }
-            incoming = conn.accept_bi() => {
-                let (mut send, mut recv) = incoming.map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+            incoming = stripe_session.stream_rx.recv() => {
+                let Some((mut send, mut recv)) = incoming else {
+                    return Err(LanBeamError::Protocol("bench stream channel closed".into()));
+                };
                 let bdone = bytes_done.clone();
                 let rpool_c = rpool.clone();
                 let ptx = progress_tx.clone();
@@ -1745,7 +2233,7 @@ async fn receive_benchmark(
                             .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
                         let rpool_ret = rpool_c.clone();
                         let ok = tokio::task::spawn_blocking(move || {
-                            let matched = *blake3::hash(&buf).as_bytes() == expected_hash;
+                            let matched = fast_blake3(&buf) == expected_hash;
                             rpool_ret.release(buf);
                             matched
                         })
@@ -1784,6 +2272,9 @@ async fn receive_benchmark(
     write_framed(&mut ctrl_send, &true).await?;
     let _ = ctrl_send.finish();
     let _ = tokio::time::timeout(Duration::from_secs(2), ctrl_send.stopped()).await;
+    for jc in stripe_session.joined_conns.lock().unwrap().drain(..) {
+        jc.close(0u32.into(), b"bench-done");
+    }
 
     Ok(TransferManifest {
         large_files: Vec::new(),
@@ -2205,7 +2696,7 @@ mod tests {
         bad_hdr[5..9].copy_from_slice(&0u32.to_be_bytes());
         bad_hdr[42..46].copy_from_slice(&(u32::MAX).to_be_bytes());
         data_send.write_all(&bad_hdr).await.unwrap();
-        if negotiated_v2(&conn) {
+        if negotiated_v3(&conn) || negotiated_v2(&conn) {
             let mut ack = [1u8; 10];
             let _ = data_recv.read_exact(&mut ack).await;
             assert_eq!(ack[9], 0);
@@ -2297,5 +2788,138 @@ mod tests {
         assert_eq!(bytes, 16 * 1024 * 1024);
         recv_res.unwrap().unwrap();
         ep.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn lanbeam_v3_multi_connection_striped_transfer() {
+        let id = Arc::new(NodeIdentity::generate().unwrap());
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "456-789";
+
+        let base = std::env::temp_dir().join("lanbeam_v3_striped_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let big: Vec<u8> = (0..(12 * 1024 * 1024))
+            .map(|i| ((i * 73 + 17) % 251) as u8)
+            .collect();
+        std::fs::write(src_dir.join("striped.bin"), &big).unwrap();
+        for i in 0..8 {
+            std::fs::write(src_dir.join(format!("tiny_{i}.txt")), format!("tiny-{i}")).unwrap();
+        }
+
+        let sessions = SessionRegistry::new();
+        let stripe_cfg = ReceiverStripeConfig {
+            identity: id.clone(),
+            cc: CongestionMode::Cubic,
+        };
+        let dst_clone = dst_dir.clone();
+        let recv_task = tokio::spawn(async move {
+            let mut completed = None;
+            while let Some(conn) = rx.recv().await {
+                let outcome = receive_connection_with_sessions(
+                    conn,
+                    &dst_clone,
+                    pin,
+                    ConflictPolicy::Overwrite,
+                    None,
+                    sessions.clone(),
+                    Some(stripe_cfg.clone()),
+                )
+                .await?;
+                if let ReceiveOutcome::Completed(m) = outcome {
+                    completed = Some(m);
+                    break;
+                }
+            }
+            completed.ok_or_else(|| LanBeamError::Protocol("never completed".into()))
+        });
+
+        let manifest = build_manifest(std::slice::from_ref(&src_dir)).unwrap();
+        let (ep, conn) = crate::transport::connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+        assert!(negotiated_v3(&conn));
+
+        let target = StripeTarget {
+            peer_ip: Ipv4Addr::LOCALHOST,
+            local_bind_ip: Some(Ipv4Addr::LOCALHOST),
+            primary_port: port,
+            expected_fp: Some(id.fingerprint),
+            cc: CongestionMode::Cubic,
+            conns: 4,
+        };
+
+        let (send_res, recv_res) = tokio::join!(
+            send_batch_striped(&conn, Some(target), &manifest, pin, 8, true, None),
+            recv_task
+        );
+        send_res.unwrap();
+        recv_res.unwrap().unwrap();
+        ep.wait_idle().await;
+        assert_eq!(std::fs::read(dst_dir.join("src/striped.bin")).unwrap(), big);
+        for i in 0..8 {
+            assert_eq!(
+                std::fs::read_to_string(dst_dir.join(format!("src/tiny_{i}.txt"))).unwrap(),
+                format!("tiny-{i}")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn quic_insufficient_space_propagates_exact_reason() {
+        let id = NodeIdentity::generate().unwrap();
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "222-333";
+
+        let base = std::env::temp_dir().join("lanbeam_reject_reason_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(src_dir.join("small.txt"), b"hello").unwrap();
+
+        let mut manifest = build_manifest(std::slice::from_ref(&src_dir)).unwrap();
+        manifest.total_bytes = u64::MAX / 2;
+
+        let dst_clone = dst_dir.clone();
+        let recv_task = tokio::spawn(async move {
+            let conn = rx.recv().await.unwrap();
+            receive_connection(conn, &dst_clone, pin, ConflictPolicy::Overwrite, None).await
+        });
+
+        let (ep, conn) = crate::transport::connect_to_peer(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+        )
+        .await
+        .unwrap();
+
+        let (send_res, recv_res) = tokio::join!(
+            send_batch(&conn, &manifest, pin, 2, true, None),
+            recv_task
+        );
+        let send_err = send_res.unwrap_err().to_string();
+        assert!(
+            send_err.contains("Insufficient disk space"),
+            "expected explicit disk space rejection, got: {send_err}"
+        );
+        assert!(matches!(recv_res.unwrap(), Err(LanBeamError::InsufficientSpace { .. })));
+        ep.wait_idle().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

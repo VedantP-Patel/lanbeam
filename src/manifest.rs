@@ -60,7 +60,7 @@ pub struct TransferManifest {
 pub fn adaptive_chunk_size(size: u64) -> u32 {
     if size < 10 * 1024 * 1024 {
         512 * 1024
-    } else if size < 1024 * 1024 * 1024 {
+    } else if size < 256 * 1024 * 1024 {
         2 * 1024 * 1024
     } else {
         4 * 1024 * 1024

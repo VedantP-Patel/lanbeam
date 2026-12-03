@@ -106,3 +106,17 @@ code { background: #0f1520; padding: 2px 6px; border-radius: 4px; font-size: 0.8
 .modal-row { display: flex; gap: 8px; flex-wrap: wrap; }
 .modal-row input { flex: 1; min-width: 180px; }
 .error-text { color: #fca5a5; font-size: 0.85rem; margin-bottom: 8px; }
+.folder-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: #0f1520;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.folder-path { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.badge-warn { background: rgba(245,158,11,0.2); color: #fbbf24; }

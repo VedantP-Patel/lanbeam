@@ -22,9 +22,19 @@ pub enum CongestionMode {
     Bbr,
 }
 
+pub const ALPN_V3: &[u8] = b"lanbeam/3";
 pub const ALPN_V2: &[u8] = b"lanbeam/2";
 pub const ALPN_V1: &[u8] = b"lanbeam/1";
+pub const ALPN_BENCH_V2: &[u8] = b"lanbeam/bench-v2";
 pub const ALPN_BENCH: &[u8] = b"lanbeam/bench-v1";
+
+/// Returns `true` if the QUIC connection negotiated the `lanbeam/3` multi-connection striped protocol.
+pub fn negotiated_v3(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol)
+        .is_some_and(|p| p == ALPN_V3)
+}
 
 /// Returns `true` if the QUIC connection negotiated the `lanbeam/2` persistent pipelined protocol.
 pub fn negotiated_v2(conn: &Connection) -> bool {
@@ -34,12 +44,20 @@ pub fn negotiated_v2(conn: &Connection) -> bool {
         .is_some_and(|p| p == ALPN_V2)
 }
 
-/// Returns `true` if the QUIC connection negotiated synthetic benchmark mode (`lanbeam/bench-v1`).
+/// Returns `true` if the QUIC connection negotiated synthetic benchmark mode v2 (`lanbeam/bench-v2`).
+pub fn negotiated_bench_v2(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol)
+        .is_some_and(|p| p == ALPN_BENCH_V2)
+}
+
+/// Returns `true` if the QUIC connection negotiated any synthetic benchmark mode.
 pub fn negotiated_bench(conn: &Connection) -> bool {
     conn.handshake_data()
         .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .and_then(|h| h.protocol)
-        .is_some_and(|p| p == ALPN_BENCH)
+        .is_some_and(|p| p == ALPN_BENCH || p == ALPN_BENCH_V2)
 }
 
 /// Builds a high-throughput `TransportConfig` tuned for 1Gbps–10Gbps LANs.
@@ -109,7 +127,13 @@ fn build_server_config(identity: &NodeIdentity, cc: CongestionMode) -> Result<Se
         .with_no_client_auth()
         .with_single_cert(vec![identity.cert_der.clone()], identity.private_key())
         .map_err(|e| LanBeamError::Protocol(format!("tls cert load: {e}")))?;
-    tls_cfg.alpn_protocols = vec![ALPN_V2.to_vec(), ALPN_V1.to_vec(), ALPN_BENCH.to_vec()];
+    tls_cfg.alpn_protocols = vec![
+        ALPN_V3.to_vec(),
+        ALPN_V2.to_vec(),
+        ALPN_V1.to_vec(),
+        ALPN_BENCH_V2.to_vec(),
+        ALPN_BENCH.to_vec(),
+    ];
 
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
         .map_err(|e| LanBeamError::Protocol(format!("quic server crypto: {e}")))?;
@@ -279,9 +303,69 @@ pub async fn connect_to_peer(
         local_bind_ip,
         expected_fp,
         cc,
-        vec![ALPN_V2.to_vec(), ALPN_V1.to_vec()],
+        vec![ALPN_V3.to_vec(), ALPN_V2.to_vec(), ALPN_V1.to_vec()],
     )
     .await
+}
+
+/// Ephemeral receiver-side QUIC endpoints bound on extra UDP ports so multi-connection transfers
+/// get independent OS socket buffers and Quinn driver tasks without competing on one UDP socket.
+pub struct ExtraQuicEndpoints {
+    pub ports: Vec<u16>,
+    endpoints: Vec<Endpoint>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ExtraQuicEndpoints {
+    fn drop(&mut self) {
+        for h in self.handles.drain(..) {
+            h.abort();
+        }
+        for ep in self.endpoints.drain(..) {
+            ep.close(0u32.into(), b"session-done");
+        }
+    }
+}
+
+/// Binds up to `count` ephemeral UDP endpoints on `bind_ip`, forwarding accepted QUIC connections.
+pub fn bind_extra_quic_endpoints(
+    identity: &NodeIdentity,
+    bind_ip: Ipv4Addr,
+    count: usize,
+    cc: CongestionMode,
+) -> Result<(ExtraQuicEndpoints, mpsc::Receiver<Connection>)> {
+    let server_cfg = build_server_config(identity, cc)?;
+    let (tx, rx) = mpsc::channel::<Connection>(32);
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| LanBeamError::Protocol("no async runtime".into()))?;
+    let mut ports = Vec::with_capacity(count);
+    let mut endpoints = Vec::with_capacity(count);
+    let mut handles = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        if let Ok(sock) = create_tuned_udp_socket(SocketAddr::V4(SocketAddrV4::new(bind_ip, 0)))
+            && let Ok(port) = sock.local_addr().map(|a| a.port())
+            && let Ok(ep) = Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server_cfg.clone()),
+                sock,
+                runtime.clone(),
+            )
+        {
+            handles.push(spawn_accept_loop(ep.clone(), tx.clone()));
+            ports.push(port);
+            endpoints.push(ep);
+        }
+    }
+
+    Ok((
+        ExtraQuicEndpoints {
+            ports,
+            endpoints,
+            handles,
+        },
+        rx,
+    ))
 }
 
 pub async fn connect_to_peer_with_alpn(
@@ -323,7 +407,7 @@ pub async fn connect_with_fallback(
         quic_port,
         expected_fp,
         cc,
-        vec![ALPN_V2.to_vec(), ALPN_V1.to_vec()],
+        vec![ALPN_V3.to_vec(), ALPN_V2.to_vec(), ALPN_V1.to_vec()],
     )
     .await
 }

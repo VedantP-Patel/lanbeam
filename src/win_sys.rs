@@ -138,27 +138,34 @@ pub fn open_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// Checks if a destination filesystem is FAT32 (4 GiB - 1 byte max file size).
-/// Returns an error early if `size > 4_294_967_295` on a FAT32 volume.
-pub fn check_disk_limits(dest_dir: &Path, total_needed: u64, max_single_file: u64) -> crate::error::Result<()> {
+/// Returns `(available_bytes, is_fat32)` for `dest_dir`, creating it if missing.
+pub fn disk_status(dest_dir: &Path) -> std::io::Result<(u64, bool)> {
     let ext_dir = to_extended_path(dest_dir);
     std::fs::create_dir_all(&ext_dir)?;
     let available = fs2::available_space(&ext_dir).or_else(|_| fs2::available_space(dest_dir))?;
+    #[cfg(windows)]
+    let fat32 = is_fat32(dest_dir);
+    #[cfg(not(windows))]
+    let fat32 = false;
+    Ok((available, fat32))
+}
+
+/// Checks if a destination filesystem is FAT32 (4 GiB - 1 byte max file size).
+/// Returns an error early if `size > 4_294_967_295` on a FAT32 volume.
+pub fn check_disk_limits(dest_dir: &Path, total_needed: u64, max_single_file: u64) -> crate::error::Result<()> {
+    let (available, fat32) = disk_status(dest_dir)?;
     if available < total_needed {
         return Err(crate::error::LanBeamError::InsufficientSpace {
             needed: total_needed,
             available,
         });
     }
-    #[cfg(windows)]
-    if max_single_file > 4_294_967_295 && is_fat32(dest_dir) {
+    if max_single_file > 4_294_967_295 && fat32 {
         return Err(crate::error::LanBeamError::Fat32LimitExceeded {
             path: dest_dir.display().to_string(),
             size: max_single_file,
         });
     }
-    #[cfg(not(windows))]
-    let _ = max_single_file;
     Ok(())
 }
 
@@ -209,6 +216,50 @@ fn is_fat32(path: &Path) -> bool {
     let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
     let name = String::from_utf16_lossy(&fs_name[..len]);
     name.eq_ignore_ascii_case("FAT32")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedConfig {
+    out_dir: String,
+}
+
+fn config_file_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("LANBeam").join("config.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(|d| PathBuf::from(d).join(".config").join("lanbeam").join("config.json"))
+    }
+}
+
+/// Loads the user-chosen Web UI destination folder from local app config if present.
+pub fn load_saved_out_dir() -> Option<PathBuf> {
+    let path = config_file_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let cfg: PersistedConfig = serde_json::from_str(&raw).ok()?;
+    let dir = PathBuf::from(cfg.out_dir);
+    if dir.as_os_str().is_empty() {
+        None
+    } else {
+        Some(dir)
+    }
+}
+
+/// Persists the chosen Web UI destination folder to local app config.
+pub fn save_saved_out_dir(dir: &Path) -> std::io::Result<()> {
+    let Some(path) = config_file_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(&PersistedConfig {
+        out_dir: dir.to_string_lossy().to_string(),
+    })
+    .map_err(std::io::Error::other)?;
+    std::fs::write(path, body)
 }
 
 #[cfg(test)]

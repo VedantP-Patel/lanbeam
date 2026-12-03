@@ -21,10 +21,18 @@ use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio_util::io::StreamReader;
 
 use crate::discovery::{LocalNicInfo, PeerRegistry, list_active_ipv4_nics, local_hostname};
+use crate::error::LanBeamError;
 use crate::manifest::{ConflictPolicy, build_manifest, sanitize_rel_path};
-use crate::transfer::{TransferProgress, resolve_conflict_path, send_batch};
-use crate::transport::{CongestionMode, connect_with_fallback};
-use crate::win_sys::{rename_with_retry, to_extended_path};
+use crate::transfer::{
+    StripeTarget, TransferProgress, resolve_conflict_path, send_batch_striped,
+    send_benchmark_striped,
+};
+use crate::transport::{
+    ALPN_BENCH, ALPN_BENCH_V2, CongestionMode, connect_with_alpn_fallback, connect_with_fallback,
+};
+use crate::win_sys::{
+    check_disk_limits, disk_status, rename_with_retry, save_saved_out_dir, to_extended_path,
+};
 
 #[derive(RustEmbed)]
 #[folder = "ui/"]
@@ -32,7 +40,8 @@ struct UiAssets;
 
 #[derive(Clone)]
 pub struct WebState {
-    pub out_dir: PathBuf,
+    pub out_dir: Arc<RwLock<PathBuf>>,
+    pub persist_out_dir: bool,
     pub web_port: u16,
     pub quic_port: u16,
     pub pin: String,
@@ -48,6 +57,9 @@ struct NodeInfoResponse {
     hostname: String,
     pin: Option<String>,
     is_loopback_client: bool,
+    out_dir: Option<String>,
+    available_bytes: u64,
+    is_fat32: bool,
     nics: Vec<LocalNicInfo>,
 }
 
@@ -71,6 +83,53 @@ struct PickPathRequest {
 #[derive(Serialize)]
 struct PickPathResponse {
     path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SetOutDirRequest {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct SetOutDirResponse {
+    out_dir: String,
+    available_bytes: u64,
+    is_fat32: bool,
+}
+
+#[derive(Deserialize)]
+struct PreflightUploadRequest {
+    total_bytes: u64,
+    max_single_file: u64,
+}
+
+#[derive(Serialize)]
+struct PreflightUploadResponse {
+    ok: bool,
+    available_bytes: u64,
+    is_fat32: bool,
+}
+
+#[derive(Serialize)]
+struct UploadBundleResponse {
+    files: usize,
+    bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct BenchPeerRequest {
+    peer_id: String,
+    pin: String,
+    mb: Option<u64>,
+    conns: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct BenchPeerResponse {
+    bytes: u64,
+    secs: f64,
+    mbps: f64,
+    gbps: f64,
 }
 
 #[derive(Serialize)]
@@ -119,10 +178,17 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/snippets", get(api_get_snippets).post(api_post_snippet))
         .route("/api/open-folder", post(api_open_folder))
         .route("/api/pick-path", post(api_pick_path))
+        .route("/api/set-out-dir", post(api_set_out_dir))
+        .route("/api/preflight-upload", post(api_preflight_upload))
         .route("/api/send-peer", post(api_send_peer))
+        .route("/api/bench-peer", post(api_bench_peer))
         .route(
             "/api/upload-raw",
             put(api_upload_raw).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/upload-bundle",
+            put(api_upload_bundle).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/download/lanbeam.exe", get(api_download_self))
         .route("/ws", get(api_ws))
@@ -152,17 +218,35 @@ fn serve_asset(name: &str, content_type: &str) -> Response {
     }
 }
 
+fn format_display_path(path: &std::path::Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
 async fn api_info(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(st): State<WebState>,
 ) -> Json<NodeInfoResponse> {
     let is_loopback = addr.ip().is_loopback();
+    let out_dir = st.out_dir.read().await.clone();
+    let (avail, fat32, display_dir) = tokio::task::spawn_blocking(move || {
+        let (avail, fat32) = disk_status(&out_dir).unwrap_or((0, false));
+        let display = is_loopback.then(|| format_display_path(&out_dir));
+        (avail, fat32, display)
+    })
+    .await
+    .unwrap_or((0, false, None));
+
     Json(NodeInfoResponse {
         web_port: st.web_port,
         quic_port: st.quic_port,
         hostname: local_hostname(),
         pin: is_loopback.then(|| st.pin.clone()),
         is_loopback_client: is_loopback,
+        out_dir: display_dir,
+        available_bytes: avail,
+        is_fat32: fat32,
         nics: list_active_ipv4_nics(),
     })
 }
@@ -206,7 +290,7 @@ async fn api_peers(State(st): State<WebState>) -> Json<Vec<PeerUiEntry>> {
 }
 
 async fn api_list_files(State(st): State<WebState>) -> Json<Vec<SharedFileEntry>> {
-    let out_dir = st.out_dir.clone();
+    let out_dir = st.out_dir.read().await.clone();
     let entries = tokio::task::spawn_blocking(move || {
         let mut entries = Vec::new();
         let walker = ignore::WalkBuilder::new(&out_dir)
@@ -253,7 +337,8 @@ async fn api_download_file(
     Path(name): Path<String>,
 ) -> Result<Response, StatusCode> {
     let safe = sanitize_rel_path(&name).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let full = to_extended_path(&st.out_dir.join(&safe));
+    let out_dir = st.out_dir.read().await.clone();
+    let full = to_extended_path(&out_dir.join(&safe));
     let file = tokio::fs::File::open(&full)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
@@ -292,7 +377,8 @@ async fn api_delete_file(
     let Ok(safe) = sanitize_rel_path(&name) else {
         return StatusCode::BAD_REQUEST;
     };
-    let full = to_extended_path(&st.out_dir.join(safe));
+    let out_dir = st.out_dir.read().await.clone();
+    let full = to_extended_path(&out_dir.join(safe));
     match tokio::fs::remove_file(full).await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(_) => StatusCode::NOT_FOUND,
@@ -308,7 +394,7 @@ async fn api_download_zip(
         .as_deref()
         .map(|p| p.trim().trim_matches('/').replace('\\', "/"))
         .unwrap_or_default();
-    let out_dir = st.out_dir.clone();
+    let out_dir = st.out_dir.read().await.clone();
 
     let files = tokio::task::spawn_blocking(move || {
         let mut collected: Vec<(String, PathBuf, u64)> = Vec::new();
@@ -336,9 +422,7 @@ async fn api_download_zip(
             if !prefix.is_empty() && !rel.starts_with(&prefix) {
                 continue;
             }
-            if let Ok(meta) = dent.metadata()
-                && meta.len() < u32::MAX as u64
-            {
+            if let Ok(meta) = dent.metadata() {
                 collected.push((rel, dent.path().to_path_buf(), meta.len()));
             }
         }
@@ -371,19 +455,141 @@ async fn api_download_zip(
         .into_response())
 }
 
+struct ZipCdEntry {
+    name: Vec<u8>,
+    crc32: u32,
+    size: u64,
+    offset: u64,
+}
+
+fn build_zip_lfh(name: &[u8], zip64_dd: bool) -> Vec<u8> {
+    let ver_needed: u16 = if zip64_dd { 45 } else { 20 };
+    let mut lfh = Vec::with_capacity(30 + name.len());
+    lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    lfh.extend_from_slice(&ver_needed.to_le_bytes());
+    lfh.extend_from_slice(&0x0808u16.to_le_bytes()); // UTF-8 + Data Descriptor
+    lfh.extend_from_slice(&0u16.to_le_bytes()); // STORE
+    lfh.extend_from_slice(&0u32.to_le_bytes());
+    lfh.extend_from_slice(&0u32.to_le_bytes());
+    lfh.extend_from_slice(&0u32.to_le_bytes());
+    lfh.extend_from_slice(&0u32.to_le_bytes());
+    lfh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    lfh.extend_from_slice(&0u16.to_le_bytes());
+    lfh.extend_from_slice(name);
+    lfh
+}
+
+fn build_zip_dd(crc: u32, size: u64, zip64_dd: bool) -> Vec<u8> {
+    if zip64_dd {
+        let mut dd = Vec::with_capacity(24);
+        dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+        dd.extend_from_slice(&crc.to_le_bytes());
+        dd.extend_from_slice(&size.to_le_bytes());
+        dd.extend_from_slice(&size.to_le_bytes());
+        dd
+    } else {
+        let mut dd = Vec::with_capacity(16);
+        dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+        dd.extend_from_slice(&crc.to_le_bytes());
+        dd.extend_from_slice(&(size as u32).to_le_bytes());
+        dd.extend_from_slice(&(size as u32).to_le_bytes());
+        dd
+    }
+}
+
+fn build_zip_central_directory_and_eocd(cd: &[ZipCdEntry], cd_offset: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut any_zip64 = false;
+
+    for entry in cd {
+        let need_size64 = entry.size >= u32::MAX as u64;
+        let need_off64 = entry.offset >= u32::MAX as u64;
+        let mut extra = Vec::new();
+        if need_size64 || need_off64 {
+            any_zip64 = true;
+            let payload_len = (if need_size64 { 16u16 } else { 0 })
+                + (if need_off64 { 8u16 } else { 0 });
+            extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra.extend_from_slice(&payload_len.to_le_bytes());
+            if need_size64 {
+                extra.extend_from_slice(&entry.size.to_le_bytes());
+                extra.extend_from_slice(&entry.size.to_le_bytes());
+            }
+            if need_off64 {
+                extra.extend_from_slice(&entry.offset.to_le_bytes());
+            }
+        }
+        let ver_needed: u16 = if !extra.is_empty() { 45 } else { 20 };
+        let size32 = if need_size64 { u32::MAX } else { entry.size as u32 };
+        let off32 = if need_off64 { u32::MAX } else { entry.offset as u32 };
+
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes()); // version made by (ZIP64 capable)
+        out.extend_from_slice(&ver_needed.to_le_bytes());
+        out.extend_from_slice(&0x0808u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&entry.crc32.to_le_bytes());
+        out.extend_from_slice(&size32.to_le_bytes());
+        out.extend_from_slice(&size32.to_le_bytes());
+        out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&off32.to_le_bytes());
+        out.extend_from_slice(&entry.name);
+        out.extend_from_slice(&extra);
+    }
+
+    let cd_size = out.len() as u64;
+    let total_entries = cd.len() as u64;
+    if any_zip64
+        || cd_offset >= u32::MAX as u64
+        || cd_size >= u32::MAX as u64
+        || total_entries >= u16::MAX as u64
+    {
+        let zip64_eocd_offset = cd_offset + cd_size;
+        // ZIP64 End of Central Directory Record (56 bytes total; 44 bytes fixed remaining size)
+        out.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        out.extend_from_slice(&44u64.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&total_entries.to_le_bytes());
+        out.extend_from_slice(&total_entries.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+
+        // ZIP64 End of Central Directory Locator
+        out.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+    }
+
+    let count16 = total_entries.min(u16::MAX as u64) as u16;
+    let cd_size32 = cd_size.min(u32::MAX as u64) as u32;
+    let cd_off32 = cd_offset.min(u32::MAX as u64) as u32;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count16.to_le_bytes());
+    out.extend_from_slice(&count16.to_le_bytes());
+    out.extend_from_slice(&cd_size32.to_le_bytes());
+    out.extend_from_slice(&cd_off32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 async fn stream_store_zip(
     files: Vec<(String, PathBuf, u64)>,
     tx: mpsc::Sender<std::result::Result<Bytes, io::Error>>,
 ) -> io::Result<()> {
-    struct CdEntry {
-        name: Vec<u8>,
-        crc32: u32,
-        size: u32,
-        offset: u32,
-    }
-
     let mut offset: u64 = 0;
-    let mut cd: Vec<CdEntry> = Vec::with_capacity(files.len());
+    let mut cd: Vec<ZipCdEntry> = Vec::with_capacity(files.len());
     let mut read_buf = vec![0u8; 64 * 1024];
 
     for (rel_name, path, expected_size) in files {
@@ -391,48 +597,32 @@ async fn stream_store_zip(
             continue;
         };
         let actual_size = file.metadata().await.map(|m| m.len()).unwrap_or(expected_size);
-        let Ok(size_u32) = u32::try_from(actual_size) else {
-            continue;
-        };
-        let Ok(local_off_u32) = u32::try_from(offset) else {
-            break;
-        };
+        let zip64_dd = actual_size >= u32::MAX as u64;
+        let local_offset = offset;
         let name_bytes = rel_name.into_bytes();
-        let Ok(name_len) = u16::try_from(name_bytes.len()) else {
+        if name_bytes.len() > u16::MAX as usize {
             continue;
-        };
+        }
 
-        // Local file header with UTF-8 flag (0x0800) + Data Descriptor flag (0x0008)
-        let mut lfh = Vec::with_capacity(30 + name_bytes.len());
-        lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        lfh.extend_from_slice(&20u16.to_le_bytes());
-        lfh.extend_from_slice(&0x0808u16.to_le_bytes());
-        lfh.extend_from_slice(&0u16.to_le_bytes()); // STORE
-        lfh.extend_from_slice(&0u32.to_le_bytes()); // mtime/date
-        lfh.extend_from_slice(&0u32.to_le_bytes()); // crc in descriptor
-        lfh.extend_from_slice(&0u32.to_le_bytes());
-        lfh.extend_from_slice(&0u32.to_le_bytes());
-        lfh.extend_from_slice(&name_len.to_le_bytes());
-        lfh.extend_from_slice(&0u16.to_le_bytes());
-        lfh.extend_from_slice(&name_bytes);
+        let lfh = build_zip_lfh(&name_bytes, zip64_dd);
         offset += lfh.len() as u64;
         if tx.send(Ok(Bytes::from(lfh))).await.is_err() {
             return Ok(());
         }
 
         let mut hasher = crc32fast::Hasher::new();
-        let mut streamed: u32 = 0;
+        let mut streamed: u64 = 0;
         loop {
             let n = file.read(&mut read_buf).await?;
             if n == 0 {
                 break;
             }
-            let take = n.min((size_u32 - streamed) as usize);
+            let take = n.min((actual_size - streamed) as usize);
             if take == 0 {
                 break;
             }
             hasher.update(&read_buf[..take]);
-            streamed += take as u32;
+            streamed += take as u64;
             offset += take as u64;
             if tx
                 .send(Ok(Bytes::copy_from_slice(&read_buf[..take])))
@@ -444,58 +634,21 @@ async fn stream_store_zip(
         }
         let crc = hasher.finalize();
 
-        let mut dd = Vec::with_capacity(16);
-        dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
-        dd.extend_from_slice(&crc.to_le_bytes());
-        dd.extend_from_slice(&streamed.to_le_bytes());
-        dd.extend_from_slice(&streamed.to_le_bytes());
+        let dd = build_zip_dd(crc, streamed, zip64_dd);
         offset += dd.len() as u64;
         if tx.send(Ok(Bytes::from(dd))).await.is_err() {
             return Ok(());
         }
 
-        cd.push(CdEntry {
+        cd.push(ZipCdEntry {
             name: name_bytes,
             crc32: crc,
             size: streamed,
-            offset: local_off_u32,
+            offset: local_offset,
         });
     }
 
-    let cd_offset = u32::try_from(offset).unwrap_or(u32::MAX);
-    let mut cd_bytes = Vec::new();
-    for entry in &cd {
-        let name_len = entry.name.len() as u16;
-        cd_bytes.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        cd_bytes.extend_from_slice(&20u16.to_le_bytes());
-        cd_bytes.extend_from_slice(&20u16.to_le_bytes());
-        cd_bytes.extend_from_slice(&0x0808u16.to_le_bytes());
-        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
-        cd_bytes.extend_from_slice(&0u32.to_le_bytes());
-        cd_bytes.extend_from_slice(&entry.crc32.to_le_bytes());
-        cd_bytes.extend_from_slice(&entry.size.to_le_bytes());
-        cd_bytes.extend_from_slice(&entry.size.to_le_bytes());
-        cd_bytes.extend_from_slice(&name_len.to_le_bytes());
-        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
-        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
-        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
-        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
-        cd_bytes.extend_from_slice(&0u32.to_le_bytes());
-        cd_bytes.extend_from_slice(&entry.offset.to_le_bytes());
-        cd_bytes.extend_from_slice(&entry.name);
-    }
-
-    let cd_size = cd_bytes.len() as u32;
-    let count = u16::try_from(cd.len()).unwrap_or(u16::MAX);
-    cd_bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    cd_bytes.extend_from_slice(&0u16.to_le_bytes());
-    cd_bytes.extend_from_slice(&0u16.to_le_bytes());
-    cd_bytes.extend_from_slice(&count.to_le_bytes());
-    cd_bytes.extend_from_slice(&count.to_le_bytes());
-    cd_bytes.extend_from_slice(&cd_size.to_le_bytes());
-    cd_bytes.extend_from_slice(&cd_offset.to_le_bytes());
-    cd_bytes.extend_from_slice(&0u16.to_le_bytes());
-
+    let cd_bytes = build_zip_central_directory_and_eocd(&cd, offset);
     let _ = tx.send(Ok(Bytes::from(cd_bytes))).await;
     Ok(())
 }
@@ -519,6 +672,80 @@ async fn api_download_self() -> Result<Response, StatusCode> {
         .into_response())
 }
 
+fn disk_limit_http_error(err: LanBeamError) -> (StatusCode, String) {
+    match err {
+        LanBeamError::InsufficientSpace { .. } | LanBeamError::Fat32LimitExceeded { .. } => {
+            (StatusCode::INSUFFICIENT_STORAGE, err.to_string())
+        }
+        other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+async fn api_preflight_upload(
+    State(st): State<WebState>,
+    Json(req): Json<PreflightUploadRequest>,
+) -> Result<Json<PreflightUploadResponse>, (StatusCode, String)> {
+    let out_dir = st.out_dir.read().await.clone();
+    let (avail, fat32) = tokio::task::spawn_blocking(move || -> crate::error::Result<(u64, bool)> {
+        check_disk_limits(&out_dir, req.total_bytes, req.max_single_file)?;
+        Ok(disk_status(&out_dir)?)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(disk_limit_http_error)?;
+
+    Ok(Json(PreflightUploadResponse {
+        ok: true,
+        available_bytes: avail,
+        is_fat32: fat32,
+    }))
+}
+
+async fn api_set_out_dir(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<WebState>,
+    Json(req): Json<SetOutDirRequest>,
+) -> Result<Json<SetOutDirResponse>, (StatusCode, String)> {
+    if !addr.ip().is_loopback() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Changing the receive folder is only allowed from this host PC".to_string(),
+        ));
+    }
+    let trimmed = req.path.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Folder path cannot be empty".to_string()));
+    }
+    let candidate = PathBuf::from(trimmed);
+    let persist = st.persist_out_dir;
+    let cand_c = candidate.clone();
+    let (display_dir, avail, fat32) = tokio::task::spawn_blocking(move || -> io::Result<(String, u64, bool)> {
+        std::fs::create_dir_all(to_extended_path(&cand_c))?;
+        let probe_meta = std::fs::metadata(to_extended_path(&cand_c))?;
+        if !probe_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Path is not a directory",
+            ));
+        }
+        let (avail, fat32) = disk_status(&cand_c)?;
+        if persist {
+            let _ = save_saved_out_dir(&cand_c);
+        }
+        Ok((format_display_path(&cand_c), avail, fat32))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid folder path: {e}")))?;
+
+    *st.out_dir.write().await = candidate;
+    Ok(Json(SetOutDirResponse {
+        out_dir: display_dir,
+        available_bytes: avail,
+        is_fat32: fat32,
+    }))
+}
+
 async fn api_upload_raw(
     State(st): State<WebState>,
     headers: HeaderMap,
@@ -530,10 +757,25 @@ async fn api_upload_raw(
         .map(percent_decode)
         .unwrap_or_else(|| "upload.bin".to_string());
 
-    let safe_rel = sanitize_rel_path(&raw_rel).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let safe_rel =
+        sanitize_rel_path(&raw_rel).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let out_dir = st.out_dir.read().await.clone();
+
+    if let Some(content_len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        let out_c = out_dir.clone();
+        tokio::task::spawn_blocking(move || check_disk_limits(&out_c, content_len, content_len))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(disk_limit_http_error)?;
+    }
+
     let mut skip = std::collections::HashSet::new();
     let final_path = resolve_conflict_path(
-        &st.out_dir.join(&safe_rel),
+        &out_dir.join(&safe_rel),
         ConflictPolicy::Rename,
         &mut skip,
         0,
@@ -562,21 +804,33 @@ async fn api_upload_raw(
         .into_data_stream()
         .map_err(|e| io::Error::other(e.to_string()));
     let mut reader = StreamReader::new(stream);
-    let written = tokio::io::copy(&mut reader, &mut writer)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    drop(writer);
+    let copy_res = tokio::io::copy(&mut reader, &mut writer).await;
+    let written = match copy_res {
+        Ok(n) => {
+            if let Err(e) = writer.flush().await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(to_extended_path(&part_path)).await;
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+            drop(writer);
+            n
+        }
+        Err(e) => {
+            drop(writer);
+            let _ = tokio::fs::remove_file(to_extended_path(&part_path)).await;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+    };
 
     let final_clone = final_path.clone();
     let part_clone = part_path.clone();
-    tokio::task::spawn_blocking(move || rename_with_retry(&part_clone, &final_clone))
+    if let Err(e) = tokio::task::spawn_blocking(move || rename_with_retry(&part_clone, &final_clone))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    {
+        let _ = tokio::fs::remove_file(to_extended_path(&part_path)).await;
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
 
     let _ = st.progress_tx.send(TransferProgress {
         direction: "browser-upload".into(),
@@ -591,6 +845,94 @@ async fn api_upload_raw(
     Ok(StatusCode::OK)
 }
 
+/// Receives a packed binary batch of small `< 256 KiB` browser uploads:
+/// repeated `[rel_path_len: u16 BE][rel_path UTF-8][file_len: u32 BE][file_bytes]`.
+async fn api_upload_bundle(
+    State(st): State<WebState>,
+    body: Bytes,
+) -> Result<Json<UploadBundleResponse>, (StatusCode, String)> {
+    let out_dir = st.out_dir.read().await.clone();
+    let total_body_len = body.len() as u64;
+    let out_c = out_dir.clone();
+    tokio::task::spawn_blocking(move || check_disk_limits(&out_c, total_body_len, total_body_len))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(disk_limit_http_error)?;
+
+    let (file_count, total_written) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, u64), (StatusCode, String)> {
+            let mut cursor = 0usize;
+            let raw = body.as_ref();
+            let mut entries: Vec<(PathBuf, &[u8])> = Vec::new();
+            let mut skip = std::collections::HashSet::new();
+
+            while cursor < raw.len() {
+                if cursor + 2 > raw.len() {
+                    return Err((StatusCode::BAD_REQUEST, "Truncated path length in bundle".into()));
+                }
+                let path_len =
+                    u16::from_be_bytes([raw[cursor], raw[cursor + 1]]) as usize;
+                cursor += 2;
+                if cursor + path_len + 4 > raw.len() {
+                    return Err((StatusCode::BAD_REQUEST, "Truncated header in bundle".into()));
+                }
+                let rel_str = std::str::from_utf8(&raw[cursor..cursor + path_len])
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid UTF-8 path in bundle".into()))?;
+                cursor += path_len;
+                let safe_rel = sanitize_rel_path(rel_str)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                let file_len = u32::from_be_bytes([
+                    raw[cursor],
+                    raw[cursor + 1],
+                    raw[cursor + 2],
+                    raw[cursor + 3],
+                ]) as usize;
+                cursor += 4;
+                if cursor + file_len > raw.len() {
+                    return Err((StatusCode::BAD_REQUEST, "Truncated payload in bundle".into()));
+                }
+                let final_path = resolve_conflict_path(
+                    &out_dir.join(&safe_rel),
+                    ConflictPolicy::Rename,
+                    &mut skip,
+                    0,
+                )
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                entries.push((final_path, &raw[cursor..cursor + file_len]));
+                cursor += file_len;
+            }
+
+            let mut total_written = 0u64;
+            for (final_path, data) in &entries {
+                if let Some(parent) = final_path.parent() {
+                    std::fs::create_dir_all(to_extended_path(parent))
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+                std::fs::write(to_extended_path(final_path), data)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                total_written += data.len() as u64;
+            }
+            Ok((entries.len(), total_written))
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    let _ = st.progress_tx.send(TransferProgress {
+        direction: "browser-upload".into(),
+        bytes_done: total_written,
+        total_bytes: total_written,
+        speed_mbps: 0.0,
+        current_file: format!("{file_count} bundled files"),
+        finished: true,
+        error: None,
+    });
+
+    Ok(Json(UploadBundleResponse {
+        files: file_count,
+        bytes: total_written,
+    }))
+}
+
 async fn api_open_folder(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(st): State<WebState>,
@@ -598,7 +940,8 @@ async fn api_open_folder(
     if !addr.ip().is_loopback() {
         return StatusCode::FORBIDDEN;
     }
-    let _ = open::that(&st.out_dir);
+    let out_dir = st.out_dir.read().await.clone();
+    let _ = open::that(&out_dir);
     StatusCode::OK
 }
 
@@ -677,8 +1020,21 @@ async fn api_send_peer(
 
     tokio::spawn(async move {
         match connect_with_fallback(&routes, qport, fp, CongestionMode::Cubic).await {
-            Ok((_chosen_ip, ep, conn)) => {
-                if let Err(e) = send_batch(&conn, &manifest, &pin, 16, true, Some(ptx.clone())).await {
+            Ok((chosen_ip, ep, conn)) => {
+                let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
+                let conns = if total_bytes >= 64 * 1024 * 1024 { 4 } else { 1 };
+                let target = StripeTarget {
+                    peer_ip: chosen_ip,
+                    local_bind_ip,
+                    primary_port: qport,
+                    expected_fp: fp,
+                    cc: CongestionMode::Cubic,
+                    conns,
+                };
+                if let Err(e) =
+                    send_batch_striped(&conn, Some(target), &manifest, &pin, 16, true, Some(ptx.clone()))
+                        .await
+                {
                     eprintln!("Web QUIC send error: {e}");
                     let _ = ptx.send(TransferProgress {
                         direction: "send".into(),
@@ -707,6 +1063,66 @@ async fn api_send_peer(
         }
     });
     Ok(StatusCode::ACCEPTED)
+}
+
+async fn api_bench_peer(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<WebState>,
+    Json(req): Json<BenchPeerRequest>,
+) -> Result<Json<BenchPeerResponse>, (StatusCode, String)> {
+    if !addr.ip().is_loopback() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Benchmark is only allowed from this host PC".to_string(),
+        ));
+    }
+    let peer = st
+        .registry
+        .find_by_query(&req.peer_id)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Peer not found".to_string()))?;
+    let local_nics = list_active_ipv4_nics();
+    let routes = peer.candidate_routes(&local_nics);
+    if routes.is_empty() {
+        return Err((StatusCode::BAD_GATEWAY, "No reachable IP for peer".to_string()));
+    }
+    let mb = req.mb.unwrap_or(256).clamp(16, 1024);
+    let conns = req.conns.unwrap_or(4).clamp(1, 8);
+    let fp = peer.fingerprint_bytes();
+    let qport = peer.quic_port;
+    let (chosen_ip, ep, conn) = connect_with_alpn_fallback(
+        &routes,
+        qport,
+        fp,
+        CongestionMode::Cubic,
+        vec![ALPN_BENCH_V2.to_vec(), ALPN_BENCH.to_vec()],
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
+    let target = StripeTarget {
+        peer_ip: chosen_ip,
+        local_bind_ip,
+        primary_port: qport,
+        expected_fp: fp,
+        cc: CongestionMode::Cubic,
+        conns,
+    };
+    let (bytes, elapsed) =
+        send_benchmark_striped(&conn, Some(target), mb, 8, &req.pin, Some(st.progress_tx.clone()))
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    ep.wait_idle().await;
+    let secs = elapsed.as_secs_f64().max(0.001);
+    let mbps = (bytes as f64 / (1024.0 * 1024.0)) / secs;
+    let gbps = (bytes as f64 * 8.0 / 1_000_000_000.0) / secs;
+    Ok(Json(BenchPeerResponse {
+        bytes,
+        secs,
+        mbps,
+        gbps,
+    }))
 }
 
 async fn api_get_snippets(State(st): State<WebState>) -> Json<Vec<String>> {
@@ -785,7 +1201,8 @@ mod tests {
         let (listener, port) = bind_web_listener(0).await.unwrap();
         let (ptx, _) = broadcast::channel(16);
         let state = WebState {
-            out_dir: dir.clone(),
+            out_dir: Arc::new(RwLock::new(dir.clone())),
+            persist_out_dir: false,
             web_port: port,
             quic_port: 53319,
             pin: "123-456".into(),
@@ -854,7 +1271,8 @@ mod tests {
     async fn non_loopback_rejected_for_host_only_endpoints() {
         let (ptx, _) = broadcast::channel(4);
         let state = WebState {
-            out_dir: std::env::temp_dir(),
+            out_dir: Arc::new(RwLock::new(std::env::temp_dir())),
+            persist_out_dir: false,
             web_port: 8080,
             quic_port: 53319,
             pin: "777-888".into(),
@@ -867,8 +1285,10 @@ mod tests {
 
         let remote_info = api_info(ConnectInfo(remote), State(state.clone())).await;
         assert!(remote_info.0.pin.is_none());
+        assert!(remote_info.0.out_dir.is_none());
         let local_info = api_info(ConnectInfo(local), State(state.clone())).await;
         assert_eq!(local_info.0.pin.as_deref(), Some("777-888"));
+        assert!(local_info.0.out_dir.is_some());
 
         assert_eq!(
             api_open_folder(ConnectInfo(remote), State(state.clone())).await,
@@ -878,6 +1298,25 @@ mod tests {
             api_delete_file(ConnectInfo(remote), State(state.clone()), Path("x.txt".into())).await,
             StatusCode::FORBIDDEN
         );
+        let set_res = api_set_out_dir(
+            ConnectInfo(remote),
+            State(state.clone()),
+            Json(SetOutDirRequest { path: "C:\\tmp".into() }),
+        )
+        .await;
+        assert!(matches!(set_res, Err((StatusCode::FORBIDDEN, _))));
+        let bench_res = api_bench_peer(
+            ConnectInfo(remote),
+            State(state.clone()),
+            Json(BenchPeerRequest {
+                peer_id: "p".into(),
+                pin: "123-456".into(),
+                mb: Some(64),
+                conns: Some(2),
+            }),
+        )
+        .await;
+        assert!(matches!(bench_res, Err((StatusCode::FORBIDDEN, _))));
         let pick_res = api_pick_path(
             ConnectInfo(remote),
             Json(PickPathRequest { kind: "file".into() }),
@@ -895,5 +1334,107 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err((StatusCode::FORBIDDEN, _))));
+    }
+
+    #[tokio::test]
+    async fn preflight_set_dir_and_upload_bundle() {
+        let base = std::env::temp_dir().join("lanbeam_web_v04_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir1 = base.join("dir1");
+        let dir2 = base.join("dir2");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+
+        let (ptx, _) = broadcast::channel(8);
+        let state = WebState {
+            out_dir: Arc::new(RwLock::new(dir1.clone())),
+            persist_out_dir: false,
+            web_port: 8080,
+            quic_port: 53319,
+            pin: "123-456".into(),
+            registry: PeerRegistry::new(),
+            progress_tx: ptx,
+            snippets: Arc::new(RwLock::new(Vec::new())),
+        };
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345));
+
+        let ok = api_preflight_upload(
+            State(state.clone()),
+            Json(PreflightUploadRequest {
+                total_bytes: 1024,
+                max_single_file: 1024,
+            }),
+        )
+        .await;
+        assert!(ok.is_ok());
+
+        let too_big = api_preflight_upload(
+            State(state.clone()),
+            Json(PreflightUploadRequest {
+                total_bytes: u64::MAX / 2,
+                max_single_file: 1024,
+            }),
+        )
+        .await;
+        assert!(matches!(too_big, Err((StatusCode::INSUFFICIENT_STORAGE, _))));
+
+        let _ = api_set_out_dir(
+            ConnectInfo(local),
+            State(state.clone()),
+            Json(SetOutDirRequest {
+                path: dir2.to_string_lossy().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Pack 2 valid small files into a binary upload bundle
+        let mut bundle = Vec::new();
+        for (p, data) in [("nested/a.txt", b"alpha" as &[u8]), ("b.txt", b"beta")] {
+            bundle.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            bundle.extend_from_slice(p.as_bytes());
+            bundle.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            bundle.extend_from_slice(data);
+        }
+        let res = api_upload_bundle(State(state.clone()), Bytes::from(bundle))
+            .await
+            .unwrap();
+        assert_eq!(res.0.files, 2);
+        assert_eq!(res.0.bytes, 9);
+        assert_eq!(std::fs::read(dir2.join("nested/a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(dir2.join("b.txt")).unwrap(), b"beta");
+
+        // Reject traversal paths cleanly inside bundle
+        let mut bad = Vec::new();
+        let p = "../escape.txt";
+        bad.extend_from_slice(&(p.len() as u16).to_be_bytes());
+        bad.extend_from_slice(p.as_bytes());
+        bad.extend_from_slice(&4u32.to_be_bytes());
+        bad.extend_from_slice(b"evil");
+        let bad_res = api_upload_bundle(State(state), Bytes::from(bad)).await;
+        assert!(matches!(bad_res, Err((StatusCode::BAD_REQUEST, _))));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zip64_headers_emitted_above_4gb() {
+        let lfh64 = build_zip_lfh(b"huge.bin", true);
+        assert_eq!(&lfh64[4..6], &45u16.to_le_bytes());
+        let dd64 = build_zip_dd(0x1234_5678, 5_000_000_000u64, true);
+        assert_eq!(dd64.len(), 24);
+        let cd_eocd = build_zip_central_directory_and_eocd(
+            &[ZipCdEntry {
+                name: b"huge.bin".to_vec(),
+                crc32: 0x1234_5678,
+                size: 5_000_000_000u64,
+                offset: 0,
+            }],
+            5_000_000_100u64,
+        );
+        // Must contain ZIP64 Extra Field tag (0x0001), ZIP64 EOCD (PK\x06\x06), Locator (PK\x06\x07), and EOCD (PK\x05\x06)
+        assert!(cd_eocd.windows(4).any(|w| w == 0x0606_4b50u32.to_le_bytes()));
+        assert!(cd_eocd.windows(4).any(|w| w == 0x0706_4b50u32.to_le_bytes()));
+        assert!(cd_eocd.windows(4).any(|w| w == 0x0605_4b50u32.to_le_bytes()));
     }
 }

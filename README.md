@@ -15,7 +15,7 @@ Download the latest standalone binary from [GitHub Releases](https://github.com/
 
 1. **Double-click `lanbeam-windows-x64.exe`** (or run `lanbeam web`).
    - It automatically starts the QUIC receiver + embedded Web UI and opens `http://127.0.0.1:8080` in your browser.
-   - From the **host browser (`127.0.0.1`)**, use **Send (QUIC)** on any discovered peer card to push local files/folders at full QUIC speed, **Open Folder** to view received files, or drag-and-drop folders directly in the browser.
+   - Choose your **Receive & Share Folder** in the Web UI (**Change Folder...** — saved automatically when `--out` is omitted) alongside live free space & FAT32 limit badges, drag-and-drop folders, use **Save All to Folder...** / ZIP64 **Download All (.zip)**, or run **Send (QUIC)** / 1-click **Test Speed** on discovered peer cards from `127.0.0.1`.
    - Plugging in a direct Ethernet cable *before or after* starting LANBeam is hot-detected within 3 seconds (`169.254.x.x`), with automatic fallback to LAN/Wi-Fi if a firewall blocks direct-link ports.
 2. **On the other PC / Phone**:
    - **Option A (Zero Download)**: Open the displayed LAN / `169.254.x.x` URL or scan the QR code to drag-and-drop files & folders directly in the browser (remote-control endpoints `Send (QUIC)` and `Open Folder` are restricted to the host PC's `127.0.0.1` browser for security).
@@ -32,14 +32,14 @@ lanbeam receive --out D:\Received
 # 2. Send a file or entire folder (auto-discovers Direct Ethernet 169.254.x.x first)
 lanbeam send D:\MyFolder --pin 482-915
 
-# 3. Send to a specific IP with 16 parallel QUIC streams & BBR congestion control
-lanbeam send .\big-archive.iso --to 169.254.10.20 --streams 16 --cc bbr
+# 3. Send with custom streams/connections & BBR congestion control (auto: 4 conns >=64 MiB)
+lanbeam send .\big-archive.iso --to 169.254.10.20 --streams 16 --conns 4 --cc bbr
 
 # 4. Scan local NICs and active peers
 lanbeam peers
 
-# 5. Run a zero-disk synthetic QUIC link speed benchmark (256 MiB)
-lanbeam bench --mb 256 --pin 482-915
+# 5. Run a zero-disk multi-connection synthetic QUIC link speed benchmark (256 MiB)
+lanbeam bench --mb 256 --conns 4 --pin 482-915
 ```
 
 You can also **drag and drop any file or folder directly onto `lanbeam.exe`** in Windows Explorer to send it immediately.
@@ -48,11 +48,11 @@ You can also **drag and drop any file or folder directly onto `lanbeam.exe`** in
 
 ## Key Features
 
-- **QUIC (`quinn`) Persistent Pipelined Streams (`lanbeam/2`)**: Negotiates `lanbeam/2` ALPN (with `lanbeam/1` fallback), opens persistent bidirectional worker streams with 4-deep sliding-window pipelining, `16 MiB` UDP buffers, `128 MiB` flow-control windows, `initial_mtu(1452)` / `initial_rtt(5ms)`, `AckFrequencyConfig`, and Windows 1 ms timer resolution (`timeBeginPeriod(1)`).
+- **Multi-Connection Striped QUIC (`lanbeam/3`)**: Negotiates `lanbeam/3` ALPN (with `lanbeam/2` and `lanbeam/1` fallback), automatically striping `>= 64 MiB` transfers across 4 parallel QUIC connections (`--conns` override), zero-copy `SendStream::write_all_chunks(Bytes)`, parallel Rayon `blake3` tree hashing (`>= 512 KiB`), 4-deep sliding-window pipelining, `16 MiB` UDP buffers, `128 MiB` flow-control windows, and Windows 1 ms timer resolution (`timeBeginPeriod(1)`).
 - **Dual-Lane Engine**:
-  - **Lane A (`>= 256 KiB`)**: Ordered chunk dispatch (avoiding NTFS `ValidDataLength` zero-fill write amplification), **single-pass in-memory BLAKE3** (0 extra disk reads, `<50 ms` startup), 3-strike LZ4 compression circuit-breaker, pooled sender/receiver file handles & chunk buffers, and **zero-loss resumable `.lanbeam.part` + binary `.lanbeam.state`** bitfields.
-  - **Lane B (`< 256 KiB`)**: Packs thousands of small files into compact micro-bundles to eliminate per-file syscall overhead.
-- **Web UI**: In-page QUIC Send modal with native Windows file/folder picker + host-only Pairing PIN badge (`127.0.0.1`), 4-way parallel browser uploads with cancel, 1-click streaming `.zip` folder downloads (`/api/download-zip`), and cross-origin clipboard copy.
+  - **Lane A (`>= 256 KiB`)**: Adaptive chunks up to `4 MiB` (`>= 256 MiB` files), ordered chunk dispatch (avoiding NTFS `ValidDataLength` zero-fill write amplification), **single-pass in-memory BLAKE3** (0 extra disk reads, `<50 ms` startup), 3-strike LZ4 compression circuit-breaker, pooled handles/buffers, explicit disk-space / FAT32 rejection reasons over QUIC, and **zero-loss resumable `.lanbeam.part` + binary `.lanbeam.state`** bitfields.
+  - **Lane B (`< 256 KiB`)**: Packs thousands of small files into compact 4 MiB micro-bundles to eliminate per-file syscall overhead.
+- **Web UI**: Dynamic **Receive & Share Folder** selector + config persistence (`%LOCALAPPDATA%\LANBeam\config.json`), upfront **Preflight Space / FAT32 Check** (`507`), batched `<256 KiB` browser uploads (`PUT /api/upload-bundle`), 4-way parallel large-file uploads with cancel & `.part` cleanup, **Save All to Folder...** + streaming ZIP64 **Download All (.zip)**, 1-click **Test Speed** & **Send (QUIC)** on peer cards (`127.0.0.1`), and cross-origin clipboard copy.
 - **Security**: Ephemeral TLS 1.3 certificates pinned by SHA-256 fingerprint + **SPAKE2** mutual PIN authentication.
 - **Windows Hardened**: `+crt-static` standalone binary, `\\?\` long-path support, reserved-name (`CON`, `NUL`, `AUX`) sanitization, Defender rename retry-with-backoff, sleep prevention, and FAT32 4 GiB / disk-space pre-checks.
 
