@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use quinn::{Connection, RecvStream, SendStream};
@@ -17,6 +17,7 @@ use crate::manifest::{
     ConflictPolicy, FileMeta, MICRO_BUNDLE_TARGET_BYTES, TransferManifest, adaptive_lz4_compress,
     sanitize_rel_path,
 };
+use crate::transport::{negotiated_bench, negotiated_v2};
 use crate::win_sys::{
     TransferPowerAndTimerGuard, check_disk_limits, open_sequential_read, rename_with_retry,
     to_extended_path,
@@ -26,6 +27,9 @@ type PreparedChunk = (Vec<u8>, [u8; 32], Option<Vec<u8>>);
 
 const LANE_LARGE_CHUNK: u8 = 1;
 const LANE_MICRO_BUNDLE: u8 = 2;
+const FRAME_EOF: u8 = 0xFF;
+const V2_INFLIGHT_PER_STREAM: usize = 4;
+const LZ4_CIRCUIT_BREAKER_LIMIT: u8 = 3;
 const STATE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const STATE_FLUSH_CHUNKS: u32 = 32;
 const MAX_CHUNK_WIRE_LEN: usize = 16 * 1024 * 1024;
@@ -307,6 +311,367 @@ pub async fn send_batch(
     let bytes_done = Arc::new(AtomicU64::new(0));
     let session_bytes = Arc::new(AtomicU64::new(0));
     let total_bytes = manifest.total_bytes.max(1);
+
+    if negotiated_v2(conn) {
+        send_batch_v2(
+            conn,
+            manifest,
+            &acceptance,
+            streams,
+            compress,
+            bytes_done.clone(),
+            session_bytes.clone(),
+            total_bytes,
+            start_time,
+            progress_tx.clone(),
+        )
+        .await?;
+    } else {
+        send_batch_v1(
+            conn,
+            manifest,
+            &acceptance,
+            streams,
+            compress,
+            bytes_done.clone(),
+            session_bytes.clone(),
+            total_bytes,
+            start_time,
+            progress_tx.clone(),
+        )
+        .await?;
+    }
+
+    // Signal completion on control stream and finish send side
+    write_framed(&mut ctrl_send, &true).await?;
+    let _ = ctrl_send.finish();
+    let _: bool = read_framed(&mut ctrl_recv, 64).await?;
+    conn.close(0u32.into(), b"done");
+
+    let sdone = session_bytes.load(Ordering::Relaxed);
+    emit_progress(
+        &progress_tx,
+        "send",
+        manifest.total_bytes,
+        sdone,
+        manifest.total_bytes,
+        start_time,
+        "Complete",
+        true,
+        None,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_batch_v2(
+    conn: &Connection,
+    manifest: &TransferManifest,
+    acceptance: &ReceiverAcceptance,
+    streams: usize,
+    compress: bool,
+    bytes_done: Arc<AtomicU64>,
+    session_bytes: Arc<AtomicU64>,
+    total_bytes: u64,
+    start_time: Instant,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+) -> Result<()> {
+    let mut large_chunks: Vec<(usize, u32)> = Vec::new();
+    let mut read_pools: Vec<Arc<ReadHandlePool>> = Vec::with_capacity(manifest.large_files.len());
+    let mut incomp_streaks: Vec<AtomicU8> = Vec::with_capacity(manifest.large_files.len());
+
+    for (fidx, file) in manifest.large_files.iter().enumerate() {
+        read_pools.push(Arc::new(ReadHandlePool::new(file.source_path.clone())));
+        incomp_streaks.push(AtomicU8::new(0));
+        if acceptance.skip_files.contains(&file.id) || file.size == 0 {
+            bytes_done.fetch_add(file.size, Ordering::Relaxed);
+            continue;
+        }
+        let done_chunks = acceptance
+            .completed_chunks
+            .get(&file.id)
+            .cloned()
+            .unwrap_or_default();
+        for chunk_idx in 0..file.total_chunks() {
+            if done_chunks.contains(&chunk_idx) {
+                let offset = chunk_idx as u64 * file.chunk_size as u64;
+                let len = (file.size - offset).min(file.chunk_size as u64);
+                bytes_done.fetch_add(len, Ordering::Relaxed);
+            } else {
+                large_chunks.push((fidx, chunk_idx));
+            }
+        }
+    }
+
+    let mut bundles: Vec<Vec<FileMeta>> = Vec::new();
+    let mut cur_bundle: Vec<FileMeta> = Vec::new();
+    let mut cur_bytes: u64 = 0;
+    for file in &manifest.small_files {
+        if acceptance.skip_files.contains(&file.id) {
+            bytes_done.fetch_add(file.size, Ordering::Relaxed);
+            continue;
+        }
+        cur_bytes += file.size;
+        cur_bundle.push(file.clone());
+        if cur_bytes >= MICRO_BUNDLE_TARGET_BYTES {
+            bundles.push(std::mem::take(&mut cur_bundle));
+            cur_bytes = 0;
+        }
+    }
+    if !cur_bundle.is_empty() {
+        bundles.push(cur_bundle);
+    }
+
+    let total_work = large_chunks.len() + bundles.len();
+    if total_work == 0 {
+        return Ok(());
+    }
+
+    let num_workers = streams.clamp(1, 16).min(total_work);
+    let large_files = Arc::new(manifest.large_files.clone());
+    let large_chunks = Arc::new(large_chunks);
+    let read_pools = Arc::new(read_pools);
+    let incomp_streaks = Arc::new(incomp_streaks);
+    let bundles = Arc::new(bundles);
+    let chunk_cursor = Arc::new(AtomicUsize::new(0));
+    let bundle_cursor = Arc::new(AtomicUsize::new(0));
+    let buf_pool = Arc::new(BufferPool::new());
+
+    let mut worker_set: JoinSet<Result<()>> = JoinSet::new();
+    for _ in 0..num_workers {
+        let conn_c = conn.clone();
+        let files_c = large_files.clone();
+        let chunks_c = large_chunks.clone();
+        let rpools_c = read_pools.clone();
+        let streaks_c = incomp_streaks.clone();
+        let bundles_c = bundles.clone();
+        let c_cur = chunk_cursor.clone();
+        let b_cur = bundle_cursor.clone();
+        let bpool_c = buf_pool.clone();
+        let bdone_c = bytes_done.clone();
+        let sdone_c = session_bytes.clone();
+        let ptx_c = progress_tx.clone();
+
+        worker_set.spawn(async move {
+            let (mut send, mut recv) = conn_c
+                .open_bi()
+                .await
+                .map_err(|e| LanBeamError::Protocol(format!("open worker stream: {e}")))?;
+
+            let inflight = Arc::new(Semaphore::new(V2_INFLIGHT_PER_STREAM));
+            let pending: Arc<std::sync::Mutex<VecDeque<(u64, String)>>> =
+                Arc::new(std::sync::Mutex::new(VecDeque::new()));
+
+            let inflight_w = inflight.clone();
+            let pending_w = pending.clone();
+            let writer = async move {
+                loop {
+                    let idx = c_cur.fetch_add(1, Ordering::Relaxed);
+                    if idx >= chunks_c.len() {
+                        break;
+                    }
+                    let (fidx, chunk_idx) = chunks_c[idx];
+                    let file_c = files_c[fidx].clone();
+                    let rpool_c = rpools_c[fidx].clone();
+                    let offset = chunk_idx as u64 * file_c.chunk_size as u64;
+                    let raw_len = (file_c.size - offset).min(file_c.chunk_size as u64) as usize;
+
+                    let permit = inflight_w
+                        .acquire()
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                    let try_compress = compress
+                        && file_c.try_compress
+                        && streaks_c[fidx].load(Ordering::Relaxed) < LZ4_CIRCUIT_BREAKER_LIMIT;
+
+                    let mut raw = bpool_c.acquire(raw_len);
+                    let (raw_read, chunk_hash, maybe_comp) = tokio::task::spawn_blocking(
+                        move || -> std::io::Result<PreparedChunk> {
+                            rpool_c.read_at(offset, &mut raw)?;
+                            let hash = *blake3::hash(&raw).as_bytes();
+                            let comp = if try_compress {
+                                adaptive_lz4_compress(&raw)
+                            } else {
+                                None
+                            };
+                            Ok((raw, hash, comp))
+                        },
+                    )
+                    .await
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+
+                    if try_compress {
+                        if maybe_comp.is_some() {
+                            streaks_c[fidx].store(0, Ordering::Relaxed);
+                        } else {
+                            streaks_c[fidx].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+
+                    let (compressed_flag, payload_slice): (u8, &[u8]) = match &maybe_comp {
+                        Some(c) => (1u8, c.as_slice()),
+                        None => (0u8, raw_read.as_slice()),
+                    };
+
+                    let mut header = [0u8; 46];
+                    header[0] = LANE_LARGE_CHUNK;
+                    header[1..5].copy_from_slice(&file_c.id.to_be_bytes());
+                    header[5..9].copy_from_slice(&chunk_idx.to_be_bytes());
+                    header[9] = compressed_flag;
+                    header[10..42].copy_from_slice(&chunk_hash);
+                    header[42..46].copy_from_slice(&(payload_slice.len() as u32).to_be_bytes());
+
+                    {
+                        let mut q = pending_w.lock().unwrap();
+                        q.push_back((raw_len as u64, file_c.rel_path));
+                    }
+                    permit.forget();
+
+                    send.write_all(&header)
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                    send.write_all(payload_slice)
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                    bpool_c.release(raw_read);
+                }
+
+                loop {
+                    let bidx = b_cur.fetch_add(1, Ordering::Relaxed);
+                    if bidx >= bundles_c.len() {
+                        break;
+                    }
+                    let batch = bundles_c[bidx].clone();
+                    let label = format!("{} small files", batch.len());
+
+                    let permit = inflight_w
+                        .acquire()
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+                    let (bundle_hash, compressed, payload, raw_sum) =
+                        tokio::task::spawn_blocking(move || -> Result<([u8; 32], u8, Vec<u8>, u64)> {
+                            let mut out = Vec::new();
+                            let mut sum = 0u64;
+                            for f in &batch {
+                                let data = std::fs::read(to_extended_path(&f.source_path))?;
+                                let flen = u32::try_from(data.len()).map_err(|_| {
+                                    LanBeamError::Protocol(format!(
+                                        "small file exceeded 4GiB: {}",
+                                        f.rel_path
+                                    ))
+                                })?;
+                                sum += data.len() as u64;
+                                out.extend_from_slice(&f.id.to_be_bytes());
+                                out.extend_from_slice(&flen.to_be_bytes());
+                                out.extend_from_slice(&data);
+                            }
+                            let hash = *blake3::hash(&out).as_bytes();
+                            let (comp_flag, payload) = if compress {
+                                if let Some(comp) = adaptive_lz4_compress(&out) {
+                                    (1u8, comp)
+                                } else {
+                                    (0u8, out)
+                                }
+                            } else {
+                                (0u8, out)
+                            };
+                            Ok((hash, comp_flag, payload, sum))
+                        })
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+
+                    let mut header = [0u8; 38];
+                    header[0] = LANE_MICRO_BUNDLE;
+                    header[1] = compressed;
+                    header[2..34].copy_from_slice(&bundle_hash);
+                    header[34..38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+
+                    {
+                        let mut q = pending_w.lock().unwrap();
+                        q.push_back((raw_sum, label));
+                    }
+                    permit.forget();
+
+                    send.write_all(&header)
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                    send.write_all(&payload)
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                }
+
+                send.write_all(&[FRAME_EOF])
+                    .await
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                send.finish()
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                Ok::<(), LanBeamError>(())
+            };
+
+            let reader = async move {
+                let mut ack = [0u8; 10];
+                loop {
+                    match recv.read_exact(&mut ack).await {
+                        Ok(()) => {
+                            let item = pending.lock().unwrap().pop_front();
+                            inflight.add_permits(1);
+                            if ack[9] != 1 {
+                                let ctx_label = item
+                                    .as_ref()
+                                    .map(|(_, l)| l.as_str())
+                                    .unwrap_or("unknown");
+                                return Err(LanBeamError::Protocol(format!(
+                                    "receiver rejected frame for {ctx_label}"
+                                )));
+                            }
+                            if let Some((sz, label)) = item {
+                                let done = bdone_c.fetch_add(sz, Ordering::Relaxed) + sz;
+                                let sdone = sdone_c.fetch_add(sz, Ordering::Relaxed) + sz;
+                                emit_progress(
+                                    &ptx_c,
+                                    "send",
+                                    done,
+                                    sdone,
+                                    total_bytes,
+                                    start_time,
+                                    &label,
+                                    false,
+                                    None,
+                                );
+                            }
+                        }
+                        Err(quinn::ReadExactError::FinishedEarly(_)) => break,
+                        Err(e) => return Err(LanBeamError::Protocol(e.to_string())),
+                    }
+                }
+                Ok::<(), LanBeamError>(())
+            };
+
+            tokio::try_join!(writer, reader)?;
+            Ok(())
+        });
+    }
+
+    while let Some(res) = worker_set.join_next().await {
+        res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_batch_v1(
+    conn: &Connection,
+    manifest: &TransferManifest,
+    acceptance: &ReceiverAcceptance,
+    streams: usize,
+    compress: bool,
+    bytes_done: Arc<AtomicU64>,
+    session_bytes: Arc<AtomicU64>,
+    total_bytes: u64,
+    start_time: Instant,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+) -> Result<()> {
     let sem = Arc::new(Semaphore::new(streams.max(1)));
     let buf_pool = Arc::new(BufferPool::new());
     let mut join_set: JoinSet<Result<()>> = JoinSet::new();
@@ -474,25 +839,6 @@ pub async fn send_batch(
     while let Some(res) = join_set.join_next().await {
         res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
     }
-
-    // Signal completion on control stream and finish send side
-    write_framed(&mut ctrl_send, &true).await?;
-    let _ = ctrl_send.finish();
-    let _: bool = read_framed(&mut ctrl_recv, 64).await?;
-    conn.close(0u32.into(), b"done");
-
-    let sdone = session_bytes.load(Ordering::Relaxed);
-    emit_progress(
-        &progress_tx,
-        "send",
-        manifest.total_bytes,
-        sdone,
-        manifest.total_bytes,
-        start_time,
-        "Complete",
-        true,
-        None,
-    );
     Ok(())
 }
 
@@ -655,7 +1001,7 @@ impl Drop for ReceiveFileCtx {
     }
 }
 
-/// Receives a transfer batch over an incoming QUIC `Connection`.
+/// Receives a transfer batch (or synthetic benchmark if `lanbeam/bench-v1` ALPN was negotiated).
 pub async fn receive_connection(
     conn: Connection,
     out_dir: &Path,
@@ -663,8 +1009,13 @@ pub async fn receive_connection(
     conflict_policy: ConflictPolicy,
     progress_tx: Option<broadcast::Sender<TransferProgress>>,
 ) -> Result<TransferManifest> {
+    if negotiated_bench(&conn) {
+        return receive_benchmark(conn, pin, progress_tx).await;
+    }
+
     let _guard = TransferPowerAndTimerGuard::acquire();
     let start_time = Instant::now();
+    let is_v2 = negotiated_v2(&conn);
 
     // 1. Control stream: SPAKE2 + Manifest
     let (mut ctrl_send, mut ctrl_recv) = conn
@@ -835,247 +1186,120 @@ pub async fn receive_connection(
                 let rpool = rx_buf_pool.clone();
 
                 workers.spawn(async move {
-                    let mut lane_buf = [0u8; 1];
-                    recv.read_exact(&mut lane_buf)
-                        .await
-                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-
-                    match lane_buf[0] {
-                        LANE_LARGE_CHUNK => {
-                            let mut hdr = [0u8; 45];
-                            recv.read_exact(&mut hdr)
-                                .await
-                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-                            let file_id = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
-                            let chunk_idx = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
-                            let compressed = hdr[8] == 1;
-                            let expected_hash: [u8; 32] = hdr[9..41].try_into().unwrap();
-                            let payload_len = u32::from_be_bytes(hdr[41..45].try_into().unwrap()) as usize;
-
-                            if payload_len > MAX_CHUNK_WIRE_LEN {
-                                let _ = send.write_all(&[0u8]).await;
-                                return Err(LanBeamError::Protocol(format!(
-                                    "chunk payload {payload_len} exceeds limit {MAX_CHUNK_WIRE_LEN}"
-                                )));
+                    loop {
+                        let mut lane_buf = [0u8; 1];
+                        match recv.read_exact(&mut lane_buf).await {
+                            Ok(()) => {}
+                            Err(quinn::ReadExactError::FinishedEarly(_)) if is_v2 => {
+                                let _ = send.finish();
+                                return Ok(());
                             }
-                            let ctx = fmap
-                                .get(&file_id)
-                                .ok_or_else(|| LanBeamError::Protocol(format!("unknown file_id {file_id}")))?
-                                .clone();
-                            if chunk_idx >= ctx.meta.total_chunks() {
-                                let _ = send.write_all(&[0u8]).await;
-                                return Err(LanBeamError::Protocol(format!(
-                                    "chunk_idx {chunk_idx} out of range for file_id {file_id}"
-                                )));
+                            Err(e) => return Err(LanBeamError::Protocol(e.to_string())),
+                        }
+
+                        match lane_buf[0] {
+                            FRAME_EOF if is_v2 => {
+                                let _ = send.finish();
+                                return Ok(());
                             }
-
-                            let mut payload = rpool.acquire(payload_len);
-                            recv.read_exact(&mut payload)
-                                .await
-                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-
-                            let pool = ctx
-                                .pool
-                                .as_ref()
-                                .ok_or_else(|| LanBeamError::Protocol("missing handle pool".into()))?
-                                .clone();
-                            let offset = chunk_idx as u64 * ctx.meta.chunk_size as u64;
-                            let rpool_ret = rpool.clone();
-
-                            let verify_write_res = tokio::task::spawn_blocking(move || -> Result<u64> {
-                                let raw = if compressed {
-                                    if payload.len() < 4 {
-                                        rpool_ret.release(payload);
-                                        return Err(LanBeamError::Protocol("truncated lz4 chunk".into()));
-                                    }
-                                    let uncomp_len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
-                                    if uncomp_len > MAX_CHUNK_WIRE_LEN {
-                                        rpool_ret.release(payload);
-                                        return Err(LanBeamError::Protocol(format!(
-                                            "uncompressed chunk size {uncomp_len} exceeds limit"
-                                        )));
-                                    }
-                                    let dec = lz4_flex::decompress_size_prepended(&payload)
-                                        .map_err(|e| LanBeamError::Protocol(format!("lz4 decompress: {e}")))?;
-                                    rpool_ret.release(payload);
-                                    dec
-                                } else {
-                                    payload
-                                };
-
-                                let actual_hash = *blake3::hash(&raw).as_bytes();
-                                if actual_hash != expected_hash {
-                                    rpool_ret.release(raw);
-                                    return Err(LanBeamError::IntegrityMismatch {
-                                        context: format!("file_id={file_id} chunk={chunk_idx}"),
-                                        expected: hex::encode(expected_hash),
-                                        actual: hex::encode(actual_hash),
-                                    });
-                                }
-
-                                let raw_len = raw.len() as u64;
-                                let write_res = pool.write_at(offset, &raw);
-                                rpool_ret.release(raw);
-                                write_res?;
-                                Ok(raw_len)
-                            })
-                            .await
-                            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-
-                            let raw_len = match verify_write_res {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    let _ = send.write_all(&[0u8]).await;
-                                    return Err(e);
-                                }
-                            };
-
-                            let mut is_new_chunk = true;
-                            if let Some(tracker) = &ctx.tracker {
-                                let mut tr = tracker.lock().await;
-                                is_new_chunk = !tr.bitfield.contains(chunk_idx);
-                                tr.bitfield.mark(chunk_idx);
-                                tr.pending_since_flush += 1;
-                                if tr.pending_since_flush >= STATE_FLUSH_CHUNKS
-                                    || tr.last_flush.elapsed() >= STATE_FLUSH_INTERVAL
-                                {
-                                    if let Ok(encoded) = bincode::serialize(&tr.bitfield) {
-                                        let sp = to_extended_path(&ctx.state_path);
-                                        let _ = tokio::task::spawn_blocking(move || std::fs::write(sp, encoded)).await;
-                                    }
-                                    tr.pending_since_flush = 0;
-                                    tr.last_flush = Instant::now();
-                                }
-                            }
-
-                            if is_new_chunk && ctx.remaining_chunks.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                let ctx_fin = ctx.clone();
-                                tokio::task::spawn_blocking(move || ctx_fin.finalize_sync())
+                            LANE_LARGE_CHUNK => {
+                                let mut hdr = [0u8; 45];
+                                recv.read_exact(&mut hdr)
                                     .await
-                                    .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+                                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                                match process_large_chunk_frame(hdr, &mut recv, &fmap, &rpool).await {
+                                    Ok((file_id, chunk_idx, raw_len, rel_path)) => {
+                                        if is_v2 {
+                                            let mut ack = [0u8; 10];
+                                            ack[0] = LANE_LARGE_CHUNK;
+                                            ack[1..5].copy_from_slice(&file_id.to_be_bytes());
+                                            ack[5..9].copy_from_slice(&chunk_idx.to_be_bytes());
+                                            ack[9] = 1;
+                                            send.write_all(&ack)
+                                                .await
+                                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                                        } else {
+                                            send.write_all(&[1u8])
+                                                .await
+                                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                                        }
+                                        let done = bdone.fetch_add(raw_len, Ordering::Relaxed) + raw_len;
+                                        let sdone = sbdone.fetch_add(raw_len, Ordering::Relaxed) + raw_len;
+                                        emit_progress(
+                                            &ptx,
+                                            "receive",
+                                            done,
+                                            sdone,
+                                            total_bytes,
+                                            start_time,
+                                            &rel_path,
+                                            false,
+                                            None,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        if is_v2 {
+                                            let mut ack = [0u8; 10];
+                                            ack[0] = LANE_LARGE_CHUNK;
+                                            let _ = send.write_all(&ack).await;
+                                        } else {
+                                            let _ = send.write_all(&[0u8]).await;
+                                        }
+                                        return Err(e);
+                                    }
+                                }
                             }
-
-                            send.write_all(&[1u8])
-                                .await
-                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-                            let done = bdone.fetch_add(raw_len, Ordering::Relaxed) + raw_len;
-                            let sdone = sbdone.fetch_add(raw_len, Ordering::Relaxed) + raw_len;
-                            emit_progress(
-                                &ptx,
-                                "receive",
-                                done,
-                                sdone,
-                                total_bytes,
-                                start_time,
-                                &ctx.meta.rel_path,
-                                false,
-                                None,
-                            );
-                            Ok(())
-                        }
-                        LANE_MICRO_BUNDLE => {
-                            let mut hdr = [0u8; 37];
-                            recv.read_exact(&mut hdr)
-                                .await
-                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-                            let compressed = hdr[0] == 1;
-                            let expected_hash: [u8; 32] = hdr[1..33].try_into().unwrap();
-                            let payload_len = u32::from_be_bytes(hdr[33..37].try_into().unwrap()) as usize;
-
-                            if payload_len > MAX_BUNDLE_WIRE_LEN {
-                                let _ = send.write_all(&[0u8]).await;
-                                return Err(LanBeamError::Protocol(format!(
-                                    "micro-bundle payload {payload_len} exceeds limit {MAX_BUNDLE_WIRE_LEN}"
-                                )));
+                            LANE_MICRO_BUNDLE => {
+                                let mut hdr = [0u8; 37];
+                                recv.read_exact(&mut hdr)
+                                    .await
+                                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                                match process_micro_bundle_frame(hdr, &mut recv, &fmap).await {
+                                    Ok(total_written) => {
+                                        if is_v2 {
+                                            let mut ack = [0u8; 10];
+                                            ack[0] = LANE_MICRO_BUNDLE;
+                                            ack[9] = 1;
+                                            send.write_all(&ack)
+                                                .await
+                                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                                        } else {
+                                            send.write_all(&[1u8])
+                                                .await
+                                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                                        }
+                                        let done = bdone.fetch_add(total_written, Ordering::Relaxed) + total_written;
+                                        let sdone = sbdone.fetch_add(total_written, Ordering::Relaxed) + total_written;
+                                        emit_progress(
+                                            &ptx,
+                                            "receive",
+                                            done,
+                                            sdone,
+                                            total_bytes,
+                                            start_time,
+                                            "Small-file bundle",
+                                            false,
+                                            None,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        if is_v2 {
+                                            let mut ack = [0u8; 10];
+                                            ack[0] = LANE_MICRO_BUNDLE;
+                                            let _ = send.write_all(&ack).await;
+                                        } else {
+                                            let _ = send.write_all(&[0u8]).await;
+                                        }
+                                        return Err(e);
+                                    }
+                                }
                             }
-
-                            let mut payload = vec![0u8; payload_len];
-                            recv.read_exact(&mut payload)
-                                .await
-                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-
-                            let fmap_c = fmap.clone();
-                            let unpack_res = tokio::task::spawn_blocking(move || -> Result<u64> {
-                                let raw = if compressed {
-                                    if payload.len() < 4 {
-                                        return Err(LanBeamError::Protocol("truncated lz4 bundle".into()));
-                                    }
-                                    let uncomp_len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
-                                    if uncomp_len > MAX_BUNDLE_WIRE_LEN {
-                                        return Err(LanBeamError::Protocol(format!(
-                                            "uncompressed bundle size {uncomp_len} exceeds limit"
-                                        )));
-                                    }
-                                    lz4_flex::decompress_size_prepended(&payload)
-                                        .map_err(|e| LanBeamError::Protocol(format!("lz4 bundle: {e}")))?
-                                } else {
-                                    payload
-                                };
-
-                                let actual_hash = *blake3::hash(&raw).as_bytes();
-                                if actual_hash != expected_hash {
-                                    return Err(LanBeamError::IntegrityMismatch {
-                                        context: "micro-bundle".into(),
-                                        expected: hex::encode(expected_hash),
-                                        actual: hex::encode(actual_hash),
-                                    });
-                                }
-
-                                let mut cursor = 0usize;
-                                let mut total_written = 0u64;
-                                while cursor + 8 <= raw.len() {
-                                    let fid = u32::from_be_bytes(raw[cursor..cursor + 4].try_into().unwrap());
-                                    let flen = u32::from_be_bytes(raw[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
-                                    cursor += 8;
-                                    if cursor + flen > raw.len() {
-                                        return Err(LanBeamError::Protocol("truncated micro-bundle entry".into()));
-                                    }
-                                    let ctx = fmap_c
-                                        .get(&fid)
-                                        .ok_or_else(|| LanBeamError::Protocol(format!("unknown bundle file_id {fid}")))?;
-                                    let mut out_f = File::create(to_extended_path(&ctx.final_path))?;
-                                    out_f.write_all(&raw[cursor..cursor + flen])?;
-                                    out_f.flush()?;
-                                    apply_mtime(&ctx.final_path, ctx.meta.mtime_secs);
-                                    ctx.finalized.store(true, Ordering::Release);
-                                    cursor += flen;
-                                    total_written += flen as u64;
-                                }
-                                if cursor != raw.len() {
-                                    return Err(LanBeamError::Protocol("trailing bytes in micro-bundle".into()));
-                                }
-                                Ok(total_written)
-                            })
-                            .await
-                            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-
-                            let total_written = match unpack_res {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    let _ = send.write_all(&[0u8]).await;
-                                    return Err(e);
-                                }
-                            };
-
-                            send.write_all(&[1u8])
-                                .await
-                                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-                            let done = bdone.fetch_add(total_written, Ordering::Relaxed) + total_written;
-                            let sdone = sbdone.fetch_add(total_written, Ordering::Relaxed) + total_written;
-                            emit_progress(
-                                &ptx,
-                                "receive",
-                                done,
-                                sdone,
-                                total_bytes,
-                                start_time,
-                                "Small-file bundle",
-                                false,
-                                None,
-                            );
-                            Ok(())
+                            other => return Err(LanBeamError::Protocol(format!("unknown lane {other}"))),
                         }
-                        other => Err(LanBeamError::Protocol(format!("unknown lane {other}"))),
+
+                        if !is_v2 {
+                            return Ok(());
+                        }
                     }
                 });
             }
@@ -1114,6 +1338,460 @@ pub async fn receive_connection(
         None,
     );
     Ok(manifest)
+}
+
+async fn process_large_chunk_frame(
+    hdr: [u8; 45],
+    recv: &mut RecvStream,
+    fmap: &HashMap<u32, Arc<ReceiveFileCtx>>,
+    rpool: &Arc<BufferPool>,
+) -> Result<(u32, u32, u64, String)> {
+    let file_id = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+    let chunk_idx = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+    let compressed = hdr[8] == 1;
+    let expected_hash: [u8; 32] = hdr[9..41].try_into().unwrap();
+    let payload_len = u32::from_be_bytes(hdr[41..45].try_into().unwrap()) as usize;
+
+    if payload_len > MAX_CHUNK_WIRE_LEN {
+        return Err(LanBeamError::Protocol(format!(
+            "chunk payload {payload_len} exceeds limit {MAX_CHUNK_WIRE_LEN}"
+        )));
+    }
+    let ctx = fmap
+        .get(&file_id)
+        .ok_or_else(|| LanBeamError::Protocol(format!("unknown file_id {file_id}")))?
+        .clone();
+    if chunk_idx >= ctx.meta.total_chunks() {
+        return Err(LanBeamError::Protocol(format!(
+            "chunk_idx {chunk_idx} out of range for file_id {file_id}"
+        )));
+    }
+
+    let mut payload = rpool.acquire(payload_len);
+    recv.read_exact(&mut payload)
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+    let pool = ctx
+        .pool
+        .as_ref()
+        .ok_or_else(|| LanBeamError::Protocol("missing handle pool".into()))?
+        .clone();
+    let offset = chunk_idx as u64 * ctx.meta.chunk_size as u64;
+    let rpool_ret = rpool.clone();
+
+    let raw_len = tokio::task::spawn_blocking(move || -> Result<u64> {
+        let raw = if compressed {
+            if payload.len() < 4 {
+                rpool_ret.release(payload);
+                return Err(LanBeamError::Protocol("truncated lz4 chunk".into()));
+            }
+            let uncomp_len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+            if uncomp_len > MAX_CHUNK_WIRE_LEN {
+                rpool_ret.release(payload);
+                return Err(LanBeamError::Protocol(format!(
+                    "uncompressed chunk size {uncomp_len} exceeds limit"
+                )));
+            }
+            let dec = lz4_flex::decompress_size_prepended(&payload)
+                .map_err(|e| LanBeamError::Protocol(format!("lz4 decompress: {e}")))?;
+            rpool_ret.release(payload);
+            dec
+        } else {
+            payload
+        };
+
+        let actual_hash = *blake3::hash(&raw).as_bytes();
+        if actual_hash != expected_hash {
+            rpool_ret.release(raw);
+            return Err(LanBeamError::IntegrityMismatch {
+                context: format!("file_id={file_id} chunk={chunk_idx}"),
+                expected: hex::encode(expected_hash),
+                actual: hex::encode(actual_hash),
+            });
+        }
+
+        let raw_len = raw.len() as u64;
+        let write_res = pool.write_at(offset, &raw);
+        rpool_ret.release(raw);
+        write_res?;
+        Ok(raw_len)
+    })
+    .await
+    .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+
+    let mut is_new_chunk = true;
+    if let Some(tracker) = &ctx.tracker {
+        let mut tr = tracker.lock().await;
+        is_new_chunk = !tr.bitfield.contains(chunk_idx);
+        tr.bitfield.mark(chunk_idx);
+        tr.pending_since_flush += 1;
+        if tr.pending_since_flush >= STATE_FLUSH_CHUNKS
+            || tr.last_flush.elapsed() >= STATE_FLUSH_INTERVAL
+        {
+            if let Ok(encoded) = bincode::serialize(&tr.bitfield) {
+                let sp = to_extended_path(&ctx.state_path);
+                let _ = tokio::task::spawn_blocking(move || std::fs::write(sp, encoded)).await;
+            }
+            tr.pending_since_flush = 0;
+            tr.last_flush = Instant::now();
+        }
+    }
+
+    if is_new_chunk && ctx.remaining_chunks.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let ctx_fin = ctx.clone();
+        tokio::task::spawn_blocking(move || ctx_fin.finalize_sync())
+            .await
+            .map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+    }
+
+    Ok((file_id, chunk_idx, raw_len, ctx.meta.rel_path.clone()))
+}
+
+async fn process_micro_bundle_frame(
+    hdr: [u8; 37],
+    recv: &mut RecvStream,
+    fmap: &HashMap<u32, Arc<ReceiveFileCtx>>,
+) -> Result<u64> {
+    let compressed = hdr[0] == 1;
+    let expected_hash: [u8; 32] = hdr[1..33].try_into().unwrap();
+    let payload_len = u32::from_be_bytes(hdr[33..37].try_into().unwrap()) as usize;
+
+    if payload_len > MAX_BUNDLE_WIRE_LEN {
+        return Err(LanBeamError::Protocol(format!(
+            "micro-bundle payload {payload_len} exceeds limit {MAX_BUNDLE_WIRE_LEN}"
+        )));
+    }
+
+    let mut payload = vec![0u8; payload_len];
+    recv.read_exact(&mut payload)
+        .await
+        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+
+    let fmap_c = fmap.clone();
+    tokio::task::spawn_blocking(move || -> Result<u64> {
+        let raw = if compressed {
+            if payload.len() < 4 {
+                return Err(LanBeamError::Protocol("truncated lz4 bundle".into()));
+            }
+            let uncomp_len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+            if uncomp_len > MAX_BUNDLE_WIRE_LEN {
+                return Err(LanBeamError::Protocol(format!(
+                    "uncompressed bundle size {uncomp_len} exceeds limit"
+                )));
+            }
+            lz4_flex::decompress_size_prepended(&payload)
+                .map_err(|e| LanBeamError::Protocol(format!("lz4 bundle: {e}")))?
+        } else {
+            payload
+        };
+
+        let actual_hash = *blake3::hash(&raw).as_bytes();
+        if actual_hash != expected_hash {
+            return Err(LanBeamError::IntegrityMismatch {
+                context: "micro-bundle".into(),
+                expected: hex::encode(expected_hash),
+                actual: hex::encode(actual_hash),
+            });
+        }
+
+        let mut cursor = 0usize;
+        let mut total_written = 0u64;
+        while cursor + 8 <= raw.len() {
+            let fid = u32::from_be_bytes(raw[cursor..cursor + 4].try_into().unwrap());
+            let flen = u32::from_be_bytes(raw[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+            cursor += 8;
+            if cursor + flen > raw.len() {
+                return Err(LanBeamError::Protocol("truncated micro-bundle entry".into()));
+            }
+            let ctx = fmap_c
+                .get(&fid)
+                .ok_or_else(|| LanBeamError::Protocol(format!("unknown bundle file_id {fid}")))?;
+            let mut out_f = File::create(to_extended_path(&ctx.final_path))?;
+            out_f.write_all(&raw[cursor..cursor + flen])?;
+            out_f.flush()?;
+            apply_mtime(&ctx.final_path, ctx.meta.mtime_secs);
+            ctx.finalized.store(true, Ordering::Release);
+            cursor += flen;
+            total_written += flen as u64;
+        }
+        if cursor != raw.len() {
+            return Err(LanBeamError::Protocol("trailing bytes in micro-bundle".into()));
+        }
+        Ok(total_written)
+    })
+    .await
+    .map_err(|e| LanBeamError::Protocol(e.to_string()))?
+}
+
+/// Runs a zero-disk synthetic QUIC throughput benchmark against a peer running `receive` or `web`.
+pub async fn send_benchmark(
+    conn: &Connection,
+    total_mb: u64,
+    streams: usize,
+    pin: &str,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+) -> Result<(u64, Duration)> {
+    let _guard = TransferPowerAndTimerGuard::acquire();
+    let total_bytes = total_mb.max(1) * 1024 * 1024;
+    let chunk_size: usize = 2 * 1024 * 1024;
+    let total_chunks = total_bytes.div_ceil(chunk_size as u64) as usize;
+
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| LanBeamError::Protocol(format!("open bench control: {e}")))?;
+
+    let pake = PakeSender::start(pin);
+    write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
+    let peer_pake_msg: Vec<u8> = read_framed(&mut ctrl_recv, 4096).await?;
+    let confirm_tag = pake.finish(&peer_pake_msg)?;
+    write_framed(&mut ctrl_send, &confirm_tag).await?;
+    write_framed(&mut ctrl_send, &(total_bytes, chunk_size as u32)).await?;
+    let accepted: bool = read_framed(&mut ctrl_recv, 64).await?;
+    if !accepted {
+        return Err(LanBeamError::Rejected);
+    }
+
+    let start_time = Instant::now();
+    let num_workers = streams.clamp(1, 16).min(total_chunks.max(1));
+    let chunk_cursor = Arc::new(AtomicUsize::new(0));
+    let bytes_done = Arc::new(AtomicU64::new(0));
+    let template = Arc::new(vec![0x5Au8; chunk_size]);
+    let template_hash = *blake3::hash(&template).as_bytes();
+
+    let mut worker_set: JoinSet<Result<()>> = JoinSet::new();
+    for _ in 0..num_workers {
+        let conn_c = conn.clone();
+        let cur_c = chunk_cursor.clone();
+        let bdone_c = bytes_done.clone();
+        let tmpl_c = template.clone();
+        let ptx_c = progress_tx.clone();
+
+        worker_set.spawn(async move {
+            let (mut send, mut recv) = conn_c
+                .open_bi()
+                .await
+                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+            let inflight = Arc::new(Semaphore::new(V2_INFLIGHT_PER_STREAM));
+            let pending: Arc<std::sync::Mutex<VecDeque<u64>>> =
+                Arc::new(std::sync::Mutex::new(VecDeque::new()));
+            let inflight_w = inflight.clone();
+            let pending_w = pending.clone();
+
+            let writer = async move {
+                loop {
+                    let idx = cur_c.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_chunks {
+                        break;
+                    }
+                    let offset = idx as u64 * chunk_size as u64;
+                    let len = (total_bytes - offset).min(chunk_size as u64) as usize;
+                    let hash = if len == chunk_size {
+                        template_hash
+                    } else {
+                        *blake3::hash(&tmpl_c[..len]).as_bytes()
+                    };
+                    let permit = inflight_w
+                        .acquire()
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                    let mut hdr = [0u8; 41];
+                    hdr[0] = LANE_LARGE_CHUNK;
+                    hdr[1..5].copy_from_slice(&(idx as u32).to_be_bytes());
+                    hdr[5..37].copy_from_slice(&hash);
+                    hdr[37..41].copy_from_slice(&(len as u32).to_be_bytes());
+                    pending_w.lock().unwrap().push_back(len as u64);
+                    permit.forget();
+                    send.write_all(&hdr)
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                    send.write_all(&tmpl_c[..len])
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                }
+                send.write_all(&[FRAME_EOF])
+                    .await
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                send.finish()
+                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                Ok::<(), LanBeamError>(())
+            };
+
+            let reader = async move {
+                let mut ack = [0u8; 5];
+                loop {
+                    match recv.read_exact(&mut ack).await {
+                        Ok(()) => {
+                            let sz = pending.lock().unwrap().pop_front().unwrap_or(0);
+                            inflight.add_permits(1);
+                            if ack[4] != 1 {
+                                return Err(LanBeamError::Protocol("bench chunk rejected".into()));
+                            }
+                            let done = bdone_c.fetch_add(sz, Ordering::Relaxed) + sz;
+                            emit_progress(
+                                &ptx_c,
+                                "bench",
+                                done,
+                                done,
+                                total_bytes,
+                                start_time,
+                                "Synthetic link benchmark",
+                                false,
+                                None,
+                            );
+                        }
+                        Err(quinn::ReadExactError::FinishedEarly(_)) => break,
+                        Err(e) => return Err(LanBeamError::Protocol(e.to_string())),
+                    }
+                }
+                Ok::<(), LanBeamError>(())
+            };
+
+            tokio::try_join!(writer, reader)?;
+            Ok(())
+        });
+    }
+
+    while let Some(res) = worker_set.join_next().await {
+        res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+    }
+
+    write_framed(&mut ctrl_send, &true).await?;
+    let _ = ctrl_send.finish();
+    let _: bool = read_framed(&mut ctrl_recv, 64).await?;
+    let elapsed = start_time.elapsed();
+    conn.close(0u32.into(), b"bench-done");
+    Ok((total_bytes, elapsed))
+}
+
+async fn receive_benchmark(
+    conn: Connection,
+    pin: &str,
+    progress_tx: Option<broadcast::Sender<TransferProgress>>,
+) -> Result<TransferManifest> {
+    let _guard = TransferPowerAndTimerGuard::acquire();
+    let start_time = Instant::now();
+
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| LanBeamError::Protocol(format!("accept bench control: {e}")))?;
+
+    let peer_pake_msg: Vec<u8> = read_framed(&mut ctrl_recv, 4096).await?;
+    let pake = PakeReceiver::start(pin);
+    write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
+    let peer_tag: [u8; 32] = read_framed(&mut ctrl_recv, 64).await?;
+    pake.finish_and_verify(&peer_pake_msg, &peer_tag)?;
+
+    let (total_bytes, _chunk_size): (u64, u32) = read_framed(&mut ctrl_recv, 64).await?;
+    write_framed(&mut ctrl_send, &true).await?;
+
+    let (ctrl_done_tx, mut ctrl_done_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+    tokio::spawn(async move {
+        let res = read_framed::<bool>(&mut ctrl_recv, 64).await.map(|_| ());
+        let _ = ctrl_done_tx.send(res);
+    });
+
+    let bytes_done = Arc::new(AtomicU64::new(0));
+    let rpool = Arc::new(BufferPool::new());
+    let mut workers: JoinSet<Result<()>> = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            ctrl_res = &mut ctrl_done_rx => {
+                ctrl_res.map_err(|_| LanBeamError::Protocol("bench control dropped".into()))??;
+                break;
+            }
+            Some(wres) = workers.join_next(), if !workers.is_empty() => {
+                wres.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+            }
+            incoming = conn.accept_bi() => {
+                let (mut send, mut recv) = incoming.map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                let bdone = bytes_done.clone();
+                let rpool_c = rpool.clone();
+                let ptx = progress_tx.clone();
+                workers.spawn(async move {
+                    loop {
+                        let mut tag = [0u8; 1];
+                        match recv.read_exact(&mut tag).await {
+                            Ok(()) => {}
+                            Err(quinn::ReadExactError::FinishedEarly(_)) => {
+                                let _ = send.finish();
+                                return Ok(());
+                            }
+                            Err(e) => return Err(LanBeamError::Protocol(e.to_string())),
+                        }
+                        if tag[0] == FRAME_EOF {
+                            let _ = send.finish();
+                            return Ok(());
+                        }
+                        if tag[0] != LANE_LARGE_CHUNK {
+                            return Err(LanBeamError::Protocol("invalid bench frame".into()));
+                        }
+                        let mut hdr = [0u8; 40];
+                        recv.read_exact(&mut hdr)
+                            .await
+                            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                        let idx_bytes: [u8; 4] = hdr[0..4].try_into().unwrap();
+                        let expected_hash: [u8; 32] = hdr[4..36].try_into().unwrap();
+                        let len = u32::from_be_bytes(hdr[36..40].try_into().unwrap()) as usize;
+                        if len > MAX_CHUNK_WIRE_LEN {
+                            return Err(LanBeamError::Protocol("bench frame too large".into()));
+                        }
+                        let mut buf = rpool_c.acquire(len);
+                        recv.read_exact(&mut buf)
+                            .await
+                            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                        let rpool_ret = rpool_c.clone();
+                        let ok = tokio::task::spawn_blocking(move || {
+                            let matched = *blake3::hash(&buf).as_bytes() == expected_hash;
+                            rpool_ret.release(buf);
+                            matched
+                        })
+                        .await
+                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                        let mut ack = [0u8; 5];
+                        ack[0..4].copy_from_slice(&idx_bytes);
+                        ack[4] = if ok { 1 } else { 0 };
+                        send.write_all(&ack)
+                            .await
+                            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                        if !ok {
+                            return Err(LanBeamError::Protocol("bench hash mismatch".into()));
+                        }
+                        let done = bdone.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+                        emit_progress(
+                            &ptx,
+                            "bench",
+                            done,
+                            done,
+                            total_bytes.max(1),
+                            start_time,
+                            "Synthetic link benchmark",
+                            false,
+                            None,
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    while let Some(res) = workers.join_next().await {
+        res.map_err(|e| LanBeamError::Protocol(e.to_string()))??;
+    }
+    write_framed(&mut ctrl_send, &true).await?;
+    let _ = ctrl_send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ctrl_send.stopped()).await;
+
+    Ok(TransferManifest {
+        large_files: Vec::new(),
+        small_files: Vec::new(),
+        total_bytes,
+        max_single_file: 0,
+        skipped_symlinks: 0,
+    })
 }
 
 pub(crate) fn resolve_conflict_path(
@@ -1527,11 +2205,97 @@ mod tests {
         bad_hdr[5..9].copy_from_slice(&0u32.to_be_bytes());
         bad_hdr[42..46].copy_from_slice(&(u32::MAX).to_be_bytes());
         data_send.write_all(&bad_hdr).await.unwrap();
-        let mut ack = [1u8; 1];
-        let _ = data_recv.read_exact(&mut ack).await;
-        assert_eq!(ack[0], 0);
+        if negotiated_v2(&conn) {
+            let mut ack = [1u8; 10];
+            let _ = data_recv.read_exact(&mut ack).await;
+            assert_eq!(ack[9], 0);
+        } else {
+            let mut ack = [1u8; 1];
+            let _ = data_recv.read_exact(&mut ack).await;
+            assert_eq!(ack[0], 0);
+        }
 
         assert!(recv_task.await.unwrap().is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn v1_alpn_fallback_compatibility() {
+        let base = std::env::temp_dir().join("lanbeam_v1_compat_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let data: Vec<u8> = (0..700_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(src_dir.join("v1.bin"), &data).unwrap();
+        std::fs::write(src_dir.join("small.txt"), b"v1 small file").unwrap();
+
+        let id = NodeIdentity::generate().unwrap();
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "321-654";
+
+        let dst_clone = dst_dir.clone();
+        let recv_task = tokio::spawn(async move {
+            let conn = rx.recv().await.unwrap();
+            receive_connection(conn, &dst_clone, pin, ConflictPolicy::Overwrite, None).await
+        });
+
+        let manifest = build_manifest(std::slice::from_ref(&src_dir)).unwrap();
+        let (ep, conn) = crate::transport::connect_to_peer_with_alpn(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+            vec![crate::transport::ALPN_V1.to_vec()],
+        )
+        .await
+        .unwrap();
+        assert!(!negotiated_v2(&conn));
+
+        let (send_res, recv_res) = tokio::join!(
+            send_batch(&conn, &manifest, pin, 4, true, None),
+            recv_task
+        );
+        send_res.unwrap();
+        recv_res.unwrap().unwrap();
+        ep.wait_idle().await;
+        assert_eq!(std::fs::read(dst_dir.join("src/v1.bin")).unwrap(), data);
+        assert_eq!(std::fs::read(dst_dir.join("src/small.txt")).unwrap(), b"v1 small file");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn synthetic_benchmark_mode_over_quic() {
+        let id = NodeIdentity::generate().unwrap();
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "888-999";
+
+        let dst_dir = std::env::temp_dir().join("lanbeam_bench_unused");
+        let recv_task = tokio::spawn(async move {
+            let conn = rx.recv().await.unwrap();
+            receive_connection(conn, &dst_dir, pin, ConflictPolicy::Overwrite, None).await
+        });
+
+        let (ep, conn) = crate::transport::connect_to_peer_with_alpn(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Some(Ipv4Addr::LOCALHOST),
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+            vec![crate::transport::ALPN_BENCH.to_vec()],
+        )
+        .await
+        .unwrap();
+
+        let (bench_res, recv_res) = tokio::join!(
+            send_benchmark(&conn, 16, 4, pin, None),
+            recv_task
+        );
+        let (bytes, _elapsed) = bench_res.unwrap();
+        assert_eq!(bytes, 16 * 1024 * 1024);
+        recv_res.unwrap().unwrap();
+        ep.wait_idle().await;
     }
 }

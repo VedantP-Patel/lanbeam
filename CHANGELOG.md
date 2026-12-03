@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.0
+### Performance & Architecture
+- **Persistent Pipelined QUIC Data Plane (`lanbeam/2`)**: Added dual-ALPN negotiation (`lanbeam/2` with `lanbeam/1` fallback) replacing per-chunk `open_bi()` + synchronous ACK stalls with persistent bidirectional worker streams, 4-deep sliding-window pipelining, and ordered chunk dispatch to eliminate Windows NTFS `ValidDataLength` out-of-order zero-fill amplification.
+- **LAN Transport Tuning**: Configured `initial_mtu(1452)`, `MtuDiscoveryConfig` (`upper_bound(8942)` for Jumbo Frames), `initial_rtt(5ms)`, `AckFrequencyConfig` (`threshold=8`, `max_ack_delay=2ms`), `32 MiB` stream receive windows, `128 MiB` connection windows, and up to `16 MiB` UDP socket buffers.
+- **Compression Circuit-Breaker**: Added a 3-strike per-file LZ4 circuit-breaker and expanded pre-compressed format detection (`iso`, `gif`, `opus`, `apk`, `docx`, `sqlite`, etc.) to skip wasted probes on binary/media files.
+- **Built-in Synthetic Link Benchmark (`lanbeam bench`)**: Added `lanbeam bench` (`lanbeam/bench-v1` ALPN) to test raw Direct Ethernet vs Wi-Fi QUIC throughput with SPAKE2 auth and zero disk writes, plus transfer speed/Gbps summaries after `lanbeam send`.
+- **Self-Host Filtering**: Added `DiscoveredPeer::is_self_host()` so running `lanbeam web` in the background no longer hijacks `lanbeam send` peer selection.
+
+### Web UI & HTTP Upgrades
+- **Host Pairing PIN Badge & Native Send Modal**: Exposed the Pairing PIN on `127.0.0.1` Web UI only, replaced `window.prompt()` with an in-page Send modal backed by loopback-only `POST /api/pick-path`, and added loopback-only `DELETE /api/files/{*name}`.
+- **4-Way Parallel Browser Uploads & Cancel**: Upgraded browser uploads to 4 concurrent workers with aggregate `MB/s`, `Gbps`, `ETA`, cancel support, and size-adaptive server `BufWriter`.
+- **Streaming `.zip` Folder Download**: Added zero-compression streaming `GET /api/download-zip` (`crc32fast`) for 1-click folder downloads and fixed RFC 5987 UTF-8 `Content-Disposition` filenames.
+- **HTTP LAN Clipboard Fallback**: Added `textarea` + `execCommand('copy')` fallback so Quick Text / Clipboard Beam `Copy` works over non-HTTPS LAN origins (`http://169.254.x.x:8080`).
+
 ## v0.2.0
 ### Fixed
 - **Windows Direct Ethernet (`169.254.x.x`) Discovery**: Enabled `if-addrs` `link-local` feature so Windows APIPA interfaces are no longer filtered out, added `IfOperStatus::Up` filtering, set `IP_MULTICAST_IF` (`set_multicast_if_v4`) on per-NIC discovery sockets, and added directed subnet broadcast + hot-unplug multicast membership cleanup.

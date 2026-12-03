@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -20,10 +20,13 @@ use tokio::sync::{RwLock, broadcast};
 
 use crate::cli::{Cli, Commands};
 use crate::crypto::{NodeIdentity, generate_pin};
-use crate::discovery::{PeerRegistry, list_active_ipv4_nics, spawn_discovery};
+use crate::discovery::{PeerRegistry, list_active_ipv4_nics, local_hostname, spawn_discovery};
 use crate::manifest::{ConflictPolicy, build_manifest};
-use crate::transfer::{TransferProgress, receive_connection, send_batch};
-use crate::transport::{CongestionMode, connect_with_fallback, infer_local_bind_ip, start_quic_servers};
+use crate::transfer::{TransferProgress, receive_connection, send_batch, send_benchmark};
+use crate::transport::{
+    ALPN_BENCH, CongestionMode, connect_with_alpn_fallback, connect_with_fallback,
+    infer_local_bind_ip, negotiated_v2, start_quic_servers,
+};
 use crate::web::{WebState, bind_web_listener, build_router};
 
 #[tokio::main]
@@ -74,6 +77,14 @@ async fn main() -> anyhow::Result<()> {
             cc,
         }) => run_web(port, quic_port, out, pin, !no_open, cc).await,
         Some(Commands::Peers { timeout_secs }) => run_peers(timeout_secs).await,
+        Some(Commands::Bench {
+            to,
+            port,
+            mb,
+            pin,
+            streams,
+            cc,
+        }) => run_bench(to, port, mb, pin, streams, cc).await,
         None => {
             // Double-click friendly default: start Web UI + QUIC receiver and open browser
             run_web(8080, 53319, PathBuf::from("./lanbeam-received"), None, true, CongestionMode::Cubic).await
@@ -119,7 +130,14 @@ async fn run_send(
             (routes, peer.quic_port, peer.fingerprint_bytes())
         }
     } else {
-        let peers = wait_for_any_peers(&registry, Duration::from_secs(3)).await;
+        let peers_all = wait_for_any_peers(&registry, Duration::from_secs(3)).await;
+        let my_host = local_hostname();
+        let external: Vec<_> = peers_all
+            .iter()
+            .filter(|p| !p.is_self_host(&my_host, &local_nics))
+            .cloned()
+            .collect();
+        let peers = if !external.is_empty() { external } else { peers_all };
         if peers.is_empty() {
             anyhow::bail!(
                 "No LANBeam peers discovered. Run `lanbeam receive` on the target PC or pass `--to <IP>`."
@@ -183,10 +201,118 @@ async fn run_send(
         }
     });
 
+    let transfer_start = Instant::now();
+    let proto_label = if negotiated_v2(&conn) { "lanbeam/2" } else { "lanbeam/1" };
     send_batch(&conn, &manifest, &pin_str, streams, !no_compress, Some(ptx)).await?;
     ep.wait_idle().await;
     let _ = prog_task.await;
+    let secs = transfer_start.elapsed().as_secs_f64().max(0.001);
+    let mbps = (manifest.total_bytes as f64 / (1024.0 * 1024.0)) / secs;
+    let gbps = (manifest.total_bytes as f64 * 8.0 / 1_000_000_000.0) / secs;
     pb.finish_with_message("Transfer complete!");
+    println!(
+        "Summary: {:.2} MB in {:.3}s | {:.1} MB/s ({:.2} Gbps) via {} ({})",
+        manifest.total_bytes as f64 / (1024.0 * 1024.0),
+        secs,
+        mbps,
+        gbps,
+        chosen_ip,
+        proto_label
+    );
+    Ok(())
+}
+
+async fn run_bench(
+    to: Option<String>,
+    port: u16,
+    mb: u64,
+    pin: Option<String>,
+    streams: usize,
+    cc: CongestionMode,
+) -> anyhow::Result<()> {
+    let identity = NodeIdentity::generate()?;
+    let peer_id = identity.fingerprint_hex()[..12].to_string();
+    let registry = PeerRegistry::new();
+    spawn_discovery(peer_id, 0, 0, identity.fingerprint_hex(), registry.clone());
+
+    let local_nics = list_active_ipv4_nics();
+    let (routes, target_port, expected_fp) = if let Some(ref target) = to {
+        if let Ok(ip) = target.parse::<Ipv4Addr>() {
+            (vec![(ip, infer_local_bind_ip(ip))], port, None)
+        } else {
+            let peer = wait_for_peer(&registry, target, Duration::from_secs(6)).await?;
+            let routes = peer.candidate_routes(&local_nics);
+            if routes.is_empty() {
+                anyhow::bail!("No reachable IP for peer {}", peer.hostname);
+            }
+            (routes, peer.quic_port, peer.fingerprint_bytes())
+        }
+    } else {
+        let peers_all = wait_for_any_peers(&registry, Duration::from_secs(3)).await;
+        let my_host = local_hostname();
+        let peers: Vec<_> = peers_all
+            .into_iter()
+            .filter(|p| !p.is_self_host(&my_host, &local_nics))
+            .collect();
+        if peers.is_empty() {
+            anyhow::bail!("No external LANBeam peers discovered. Pass `--to <IP>`.");
+        }
+        let chosen = peers.into_iter().next().unwrap();
+        let routes = chosen.candidate_routes(&local_nics);
+        (routes, chosen.quic_port, chosen.fingerprint_bytes())
+    };
+
+    let pin_str = match pin {
+        Some(p) => p,
+        None => {
+            print!("Enter pairing PIN shown on receiver: ");
+            io::stdout().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            line.trim().to_string()
+        }
+    };
+
+    println!("Benchmarking {}:{} ({mb} MiB synthetic, {streams} streams)...", routes[0].0, target_port);
+    let (chosen_ip, ep, conn) = connect_with_alpn_fallback(
+        &routes,
+        target_port,
+        expected_fp,
+        cc,
+        vec![ALPN_BENCH.to_vec()],
+    )
+    .await?;
+
+    let total_bytes = mb.max(1) * 1024 * 1024;
+    let (ptx, mut prx) = broadcast::channel::<TransferProgress>(128);
+    let pb = ProgressBar::new(total_bytes);
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template("[{elapsed_precise}] [{bar:40.magenta/blue}] {bytes}/{total_bytes} ({bytes_per_sec})")
+            .unwrap()
+            .progress_chars("=>-"),
+    );
+    let pb_c = pb.clone();
+    let prog_task = tokio::spawn(async move {
+        while let Ok(p) = prx.recv().await {
+            pb_c.set_position(p.bytes_done);
+            if p.finished {
+                break;
+            }
+        }
+    });
+
+    let (sent, elapsed) = send_benchmark(&conn, mb, streams, &pin_str, Some(ptx)).await?;
+    ep.wait_idle().await;
+    prog_task.abort();
+    pb.finish_and_clear();
+    let secs = elapsed.as_secs_f64().max(0.001);
+    let mbps = (sent as f64 / (1024.0 * 1024.0)) / secs;
+    let gbps = (sent as f64 * 8.0 / 1_000_000_000.0) / secs;
+    println!(
+        "Benchmark Result ({chosen_ip}:{target_port}): {mb} MiB in {:.3}s -> {:.1} MB/s ({:.2} Gbps)",
+        secs, mbps, gbps
+    );
     Ok(())
 }
 
@@ -297,6 +423,7 @@ async fn run_web(
         out_dir: out.clone(),
         web_port,
         quic_port,
+        pin: pin_str.clone(),
         registry,
         progress_tx: progress_tx.clone(),
         snippets: Arc::new(RwLock::new(Vec::new())),

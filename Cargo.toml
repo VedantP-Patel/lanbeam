@@ -1,6 +1,6 @@
 [package]
 name = "lanbeam"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "High-speed, zero-install, end-to-end encrypted direct LAN file transfer over QUIC and embedded Web UI"
 license = "MIT"
@@ -12,6 +12,7 @@ bincode = "1"
 blake3 = { version = "1.8", features = ["rayon"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
 fs2 = "0.4"
 futures-util = "0.3"
 hex = "0.4"

@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quinn::congestion::{BbrConfig, CubicConfig};
-use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig, VarInt};
+use quinn::{
+    AckFrequencyConfig, ClientConfig, Connection, Endpoint, MtuDiscoveryConfig, ServerConfig,
+    TransportConfig, VarInt,
+};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::sync::mpsc;
 
@@ -19,14 +22,48 @@ pub enum CongestionMode {
     Bbr,
 }
 
+pub const ALPN_V2: &[u8] = b"lanbeam/2";
+pub const ALPN_V1: &[u8] = b"lanbeam/1";
+pub const ALPN_BENCH: &[u8] = b"lanbeam/bench-v1";
+
+/// Returns `true` if the QUIC connection negotiated the `lanbeam/2` persistent pipelined protocol.
+pub fn negotiated_v2(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol)
+        .is_some_and(|p| p == ALPN_V2)
+}
+
+/// Returns `true` if the QUIC connection negotiated synthetic benchmark mode (`lanbeam/bench-v1`).
+pub fn negotiated_bench(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol)
+        .is_some_and(|p| p == ALPN_BENCH)
+}
+
 /// Builds a high-throughput `TransportConfig` tuned for 1Gbps–10Gbps LANs.
 pub fn build_tuned_transport(cc: CongestionMode) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(128));
     cfg.max_concurrent_uni_streams(VarInt::from_u32(128));
-    cfg.stream_receive_window(VarInt::from_u32(16 * 1024 * 1024));
-    cfg.receive_window(VarInt::from_u32(64 * 1024 * 1024));
-    cfg.send_window(64 * 1024 * 1024);
+    cfg.stream_receive_window(VarInt::from_u32(32 * 1024 * 1024));
+    cfg.receive_window(VarInt::from_u32(128 * 1024 * 1024));
+    cfg.send_window(128 * 1024 * 1024);
+    cfg.send_fairness(false);
+    cfg.initial_mtu(1452);
+    cfg.initial_rtt(Duration::from_millis(5));
+
+    let mut mtu_cfg = MtuDiscoveryConfig::default();
+    mtu_cfg.upper_bound(8942);
+    cfg.mtu_discovery_config(Some(mtu_cfg));
+
+    let mut ack_cfg = AckFrequencyConfig::default();
+    ack_cfg.ack_eliciting_threshold(VarInt::from_u32(8));
+    ack_cfg.max_ack_delay(Some(Duration::from_millis(2)));
+    ack_cfg.reordering_threshold(VarInt::from_u32(4));
+    cfg.ack_frequency_config(Some(ack_cfg));
+
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     if let Ok(idle) = Duration::from_secs(30).try_into() {
         cfg.max_idle_timeout(Some(idle));
@@ -42,7 +79,7 @@ pub fn build_tuned_transport(cc: CongestionMode) -> Arc<TransportConfig> {
     Arc::new(cfg)
 }
 
-/// Creates a UDP socket with 8 MiB send/receive buffers to prevent burst drops at 1Gbps–10Gbps.
+/// Creates a UDP socket with up to 16 MiB send/receive buffers to prevent burst drops at 1Gbps–10Gbps.
 pub fn create_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<UdpSocket> {
     let domain = if bind_addr.is_ipv4() {
         Domain::IPV4
@@ -50,20 +87,29 @@ pub fn create_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<UdpSock
         Domain::IPV6
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+    for sz in [16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024] {
+        if sock.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for sz in [16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024] {
+        if sock.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
     sock.bind(&SockAddr::from(bind_addr))?;
     Ok(sock.into())
 }
 
 fn build_server_config(identity: &NodeIdentity, cc: CongestionMode) -> Result<ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| LanBeamError::Protocol(format!("tls server config: {e}")))?
         .with_no_client_auth()
         .with_single_cert(vec![identity.cert_der.clone()], identity.private_key())
         .map_err(|e| LanBeamError::Protocol(format!("tls cert load: {e}")))?;
+    tls_cfg.alpn_protocols = vec![ALPN_V2.to_vec(), ALPN_V1.to_vec(), ALPN_BENCH.to_vec()];
 
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
         .map_err(|e| LanBeamError::Protocol(format!("quic server crypto: {e}")))?;
@@ -72,15 +118,20 @@ fn build_server_config(identity: &NodeIdentity, cc: CongestionMode) -> Result<Se
     Ok(server_cfg)
 }
 
-fn build_client_config(expected_fp: Option<[u8; 32]>, cc: CongestionMode) -> Result<ClientConfig> {
+fn build_client_config(
+    expected_fp: Option<[u8; 32]>,
+    cc: CongestionMode,
+    alpns: Vec<Vec<u8>>,
+) -> Result<ClientConfig> {
     let verifier = Arc::new(FingerprintVerifier::new(expected_fp));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| LanBeamError::Protocol(format!("tls client config: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    tls_cfg.alpn_protocols = alpns;
 
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
         .map_err(|e| LanBeamError::Protocol(format!("quic client crypto: {e}")))?;
@@ -214,6 +265,7 @@ pub fn infer_local_bind_ip(peer_ip: Ipv4Addr) -> Option<Ipv4Addr> {
 
 /// Connects to a peer QUIC endpoint, binding directly to `local_bind_ip` when known
 /// to bypass Windows multi-NIC `IP_PKTINFO` `WSAEINVAL` errors.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn connect_to_peer(
     peer_ip: Ipv4Addr,
     quic_port: u16,
@@ -221,13 +273,32 @@ pub async fn connect_to_peer(
     expected_fp: Option<[u8; 32]>,
     cc: CongestionMode,
 ) -> Result<(Endpoint, Connection)> {
+    connect_to_peer_with_alpn(
+        peer_ip,
+        quic_port,
+        local_bind_ip,
+        expected_fp,
+        cc,
+        vec![ALPN_V2.to_vec(), ALPN_V1.to_vec()],
+    )
+    .await
+}
+
+pub async fn connect_to_peer_with_alpn(
+    peer_ip: Ipv4Addr,
+    quic_port: u16,
+    local_bind_ip: Option<Ipv4Addr>,
+    expected_fp: Option<[u8; 32]>,
+    cc: CongestionMode,
+    alpns: Vec<Vec<u8>>,
+) -> Result<(Endpoint, Connection)> {
     let bind_ip = local_bind_ip
         .or_else(|| infer_local_bind_ip(peer_ip))
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
     let sock = create_tuned_udp_socket(SocketAddr::V4(SocketAddrV4::new(bind_ip, 0)))?;
     let runtime = quinn::default_runtime().ok_or_else(|| LanBeamError::Protocol("no async runtime".into()))?;
     let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime)?;
-    endpoint.set_default_client_config(build_client_config(expected_fp, cc)?);
+    endpoint.set_default_client_config(build_client_config(expected_fp, cc, alpns)?);
 
     let target = SocketAddr::V4(SocketAddrV4::new(peer_ip, quic_port));
     let conn = endpoint
@@ -247,13 +318,37 @@ pub async fn connect_with_fallback(
     expected_fp: Option<[u8; 32]>,
     cc: CongestionMode,
 ) -> Result<(Ipv4Addr, Endpoint, Connection)> {
+    connect_with_alpn_fallback(
+        routes,
+        quic_port,
+        expected_fp,
+        cc,
+        vec![ALPN_V2.to_vec(), ALPN_V1.to_vec()],
+    )
+    .await
+}
+
+pub async fn connect_with_alpn_fallback(
+    routes: &[(Ipv4Addr, Option<Ipv4Addr>)],
+    quic_port: u16,
+    expected_fp: Option<[u8; 32]>,
+    cc: CongestionMode,
+    alpns: Vec<Vec<u8>>,
+) -> Result<(Ipv4Addr, Endpoint, Connection)> {
     if routes.is_empty() {
         return Err(LanBeamError::PeerUnreachable("No candidate routes available".into()));
     }
     let mut last_err = None;
     let use_timeout = routes.len() > 1;
     for &(peer_ip, local_bind) in routes {
-        let fut = connect_to_peer(peer_ip, quic_port, local_bind, expected_fp, cc);
+        let fut = connect_to_peer_with_alpn(
+            peer_ip,
+            quic_port,
+            local_bind,
+            expected_fp,
+            cc,
+            alpns.clone(),
+        );
         let attempt = if use_timeout {
             match tokio::time::timeout(Duration::from_millis(3500), fut).await {
                 Ok(res) => res,

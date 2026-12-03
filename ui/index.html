@@ -14,6 +14,11 @@
         <p class="subtitle">Zero-Install High-Speed Direct LAN &amp; Ethernet Transfer</p>
       </div>
       <div class="header-actions">
+        <div id="pinBadge" class="pin-badge hidden">
+          <span class="subtitle">Pairing PIN:</span>
+          <code id="pinValue">---</code>
+          <button id="copyPinBtn" class="btn btn-small" type="button">Copy</button>
+        </div>
         <a href="/download/lanbeam.exe" class="btn btn-secondary" download>Download Portable App (.exe)</a>
       </div>
     </header>
@@ -37,6 +42,10 @@
           </div>
           <div class="progress-track">
             <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="progress-foot">
+            <span id="progressBytes" class="subtitle"></span>
+            <button id="cancelUploadBtn" class="btn btn-small btn-danger hidden" type="button">Cancel</button>
           </div>
         </div>
       </div>
@@ -73,13 +82,42 @@
       <div class="card-head">
         <h2>Received &amp; Shared Files</h2>
         <div class="btn-row" style="margin-top:0">
-          <button id="openFolderBtn" class="btn btn-small" type="button">Open Folder</button>
+          <a id="downloadZipBtn" href="/api/download-zip" class="btn btn-small hidden" download>Download All (.zip)</a>
+          <button id="openFolderBtn" class="btn btn-small hidden" type="button">Open Folder</button>
           <button id="refreshFilesBtn" class="btn btn-small" type="button">Refresh</button>
         </div>
       </div>
       <div id="filesList" class="list-box">No files yet.</div>
     </section>
   </div>
+
+  <!-- In-page QUIC Send Modal (host 127.0.0.1 only) -->
+  <div id="sendModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="sendModalTitle">Send via QUIC</h2>
+        <button id="closeSendModalBtn" class="btn btn-small" type="button">Close</button>
+      </div>
+      <p id="sendModalRoute" class="subtitle" style="margin-bottom:12px"></p>
+      <div class="modal-field">
+        <label for="sendPathInput">Local File or Folder Path</label>
+        <div class="modal-row">
+          <input id="sendPathInput" type="text" placeholder="C:\path\to\file_or_folder" />
+          <button id="browseFileBtn" class="btn btn-small" type="button">Browse File</button>
+          <button id="browseFolderBtn" class="btn btn-small" type="button">Browse Folder</button>
+        </div>
+      </div>
+      <div class="modal-field">
+        <label for="sendPinInput">Receiver Pairing PIN</label>
+        <input id="sendPinInput" type="text" placeholder="e.g. 482-915" />
+      </div>
+      <div id="sendModalErr" class="error-text hidden"></div>
+      <div class="btn-row" style="justify-content:flex-end">
+        <button id="confirmSendBtn" class="btn btn-primary" type="button">Start QUIC Transfer</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/app.js"></script>
 </body>
 </html>

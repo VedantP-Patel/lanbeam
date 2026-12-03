@@ -37,6 +37,9 @@ lanbeam send .\big-archive.iso --to 169.254.10.20 --streams 16 --cc bbr
 
 # 4. Scan local NICs and active peers
 lanbeam peers
+
+# 5. Run a zero-disk synthetic QUIC link speed benchmark (256 MiB)
+lanbeam bench --mb 256 --pin 482-915
 ```
 
 You can also **drag and drop any file or folder directly onto `lanbeam.exe`** in Windows Explorer to send it immediately.
@@ -45,10 +48,11 @@ You can also **drag and drop any file or folder directly onto `lanbeam.exe`** in
 
 ## Key Features
 
-- **QUIC (`quinn`) Parallel Streams**: Eliminates TCP Head-of-Line blocking (16 streams default); tuned with 8 MiB UDP buffers, 64 MiB flow-control windows, and Windows 1 ms timer resolution (`timeBeginPeriod(1)`).
+- **QUIC (`quinn`) Persistent Pipelined Streams (`lanbeam/2`)**: Negotiates `lanbeam/2` ALPN (with `lanbeam/1` fallback), opens persistent bidirectional worker streams with 4-deep sliding-window pipelining, `16 MiB` UDP buffers, `128 MiB` flow-control windows, `initial_mtu(1452)` / `initial_rtt(5ms)`, `AckFrequencyConfig`, and Windows 1 ms timer resolution (`timeBeginPeriod(1)`).
 - **Dual-Lane Engine**:
-  - **Lane A (`>= 256 KiB`)**: Parallel chunked streams with **single-pass in-memory BLAKE3** (0 extra disk reads, `<50 ms` startup), pooled sender/receiver file handles & chunk buffers, and **zero-loss resumable `.lanbeam.part` + binary `.lanbeam.state`** bitfields.
+  - **Lane A (`>= 256 KiB`)**: Ordered chunk dispatch (avoiding NTFS `ValidDataLength` zero-fill write amplification), **single-pass in-memory BLAKE3** (0 extra disk reads, `<50 ms` startup), 3-strike LZ4 compression circuit-breaker, pooled sender/receiver file handles & chunk buffers, and **zero-loss resumable `.lanbeam.part` + binary `.lanbeam.state`** bitfields.
   - **Lane B (`< 256 KiB`)**: Packs thousands of small files into compact micro-bundles to eliminate per-file syscall overhead.
+- **Web UI**: In-page QUIC Send modal with native Windows file/folder picker + host-only Pairing PIN badge (`127.0.0.1`), 4-way parallel browser uploads with cancel, 1-click streaming `.zip` folder downloads (`/api/download-zip`), and cross-origin clipboard copy.
 - **Security**: Ephemeral TLS 1.3 certificates pinned by SHA-256 fingerprint + **SPAKE2** mutual PIN authentication.
 - **Windows Hardened**: `+crt-static` standalone binary, `\\?\` long-path support, reserved-name (`CON`, `NUL`, `AUX`) sanitization, Defender rename retry-with-backoff, sleep prevention, and FAT32 4 GiB / disk-space pre-checks.
 

@@ -107,4 +107,26 @@ pub enum Commands {
         #[arg(short, long, default_value_t = 4)]
         timeout_secs: u64,
     },
+
+    /// Run a zero-disk synthetic QUIC link speed benchmark against a peer
+    Bench {
+        /// Target peer hostname, peer ID, or IP address (optional if only 1 external peer)
+        #[arg(short, long)]
+        to: Option<String>,
+        /// Target QUIC port (used with direct IP if discovery wasn't used)
+        #[arg(short, long, default_value_t = 53319)]
+        port: u16,
+        /// Amount of synthetic data to stream in MiB
+        #[arg(long, default_value_t = 256)]
+        mb: u64,
+        /// Pairing PIN (6 digits, e.g. 482-915)
+        #[arg(long)]
+        pin: Option<String>,
+        /// Number of persistent parallel QUIC streams
+        #[arg(short, long, default_value_t = 8)]
+        streams: usize,
+        /// QUIC congestion control algorithm
+        #[arg(long, value_enum, default_value_t = CongestionMode::Cubic)]
+        cc: CongestionMode,
+    },
 }

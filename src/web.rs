@@ -4,22 +4,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use bytes::Bytes;
 use futures_util::TryStreamExt;
 use qrcode::QrCode;
 use qrcode::render::svg;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio_util::io::StreamReader;
 
-use crate::discovery::{LocalNicInfo, PeerRegistry, list_active_ipv4_nics};
+use crate::discovery::{LocalNicInfo, PeerRegistry, list_active_ipv4_nics, local_hostname};
 use crate::manifest::{ConflictPolicy, build_manifest, sanitize_rel_path};
 use crate::transfer::{TransferProgress, resolve_conflict_path, send_batch};
 use crate::transport::{CongestionMode, connect_with_fallback};
@@ -34,6 +35,7 @@ pub struct WebState {
     pub out_dir: PathBuf,
     pub web_port: u16,
     pub quic_port: u16,
+    pub pin: String,
     pub registry: PeerRegistry,
     pub progress_tx: broadcast::Sender<TransferProgress>,
     pub snippets: Arc<RwLock<Vec<String>>>,
@@ -43,7 +45,32 @@ pub struct WebState {
 struct NodeInfoResponse {
     web_port: u16,
     quic_port: u16,
+    hostname: String,
+    pin: Option<String>,
+    is_loopback_client: bool,
     nics: Vec<LocalNicInfo>,
+}
+
+#[derive(Serialize)]
+struct PeerUiEntry {
+    #[serde(flatten)]
+    peer: crate::discovery::DiscoveredPeer,
+    is_self_host: bool,
+}
+
+#[derive(Deserialize)]
+struct ZipQuery {
+    prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PickPathRequest {
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct PickPathResponse {
+    path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -87,9 +114,11 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/qr", get(api_qr))
         .route("/api/peers", get(api_peers))
         .route("/api/files", get(api_list_files))
-        .route("/api/files/{*name}", get(api_download_file))
+        .route("/api/files/{*name}", get(api_download_file).delete(api_delete_file))
+        .route("/api/download-zip", get(api_download_zip))
         .route("/api/snippets", get(api_get_snippets).post(api_post_snippet))
         .route("/api/open-folder", post(api_open_folder))
+        .route("/api/pick-path", post(api_pick_path))
         .route("/api/send-peer", post(api_send_peer))
         .route(
             "/api/upload-raw",
@@ -123,10 +152,17 @@ fn serve_asset(name: &str, content_type: &str) -> Response {
     }
 }
 
-async fn api_info(State(st): State<WebState>) -> Json<NodeInfoResponse> {
+async fn api_info(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<WebState>,
+) -> Json<NodeInfoResponse> {
+    let is_loopback = addr.ip().is_loopback();
     Json(NodeInfoResponse {
         web_port: st.web_port,
         quic_port: st.quic_port,
+        hostname: local_hostname(),
+        pin: is_loopback.then(|| st.pin.clone()),
+        is_loopback_client: is_loopback,
         nics: list_active_ipv4_nics(),
     })
 }
@@ -153,8 +189,20 @@ async fn api_qr(State(st): State<WebState>) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/svg+xml")], svg_str)
 }
 
-async fn api_peers(State(st): State<WebState>) -> Json<Vec<crate::discovery::DiscoveredPeer>> {
-    Json(st.registry.list_active().await)
+async fn api_peers(State(st): State<WebState>) -> Json<Vec<PeerUiEntry>> {
+    let my_host = local_hostname();
+    let local_nics = list_active_ipv4_nics();
+    let list = st
+        .registry
+        .list_active()
+        .await
+        .into_iter()
+        .map(|peer| {
+            let is_self_host = peer.is_self_host(&my_host, &local_nics);
+            PeerUiEntry { peer, is_self_host }
+        })
+        .collect();
+    Json(list)
 }
 
 async fn api_list_files(State(st): State<WebState>) -> Json<Vec<SharedFileEntry>> {
@@ -205,10 +253,19 @@ async fn api_download_file(
     Path(name): Path<String>,
 ) -> Result<Response, StatusCode> {
     let safe = sanitize_rel_path(&name).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let full = to_extended_path(&st.out_dir.join(safe));
+    let full = to_extended_path(&st.out_dir.join(&safe));
     let file = tokio::fs::File::open(&full)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
+    let basename = safe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download.bin".to_string());
+    let ascii_fallback: String = basename
+        .chars()
+        .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
+        .collect();
+    let utf8_encoded = percent_encode_utf8(&basename);
     let stream = tokio_util::io::ReaderStream::new(file);
     let body = Body::from_stream(stream);
     Ok((
@@ -216,12 +273,231 @@ async fn api_download_file(
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", name.replace('"', "_")),
+                format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_encoded}"),
             ),
         ],
         body,
     )
         .into_response())
+}
+
+async fn api_delete_file(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<WebState>,
+    Path(name): Path<String>,
+) -> StatusCode {
+    if !addr.ip().is_loopback() {
+        return StatusCode::FORBIDDEN;
+    }
+    let Ok(safe) = sanitize_rel_path(&name) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let full = to_extended_path(&st.out_dir.join(safe));
+    match tokio::fs::remove_file(full).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::NOT_FOUND,
+    }
+}
+
+async fn api_download_zip(
+    State(st): State<WebState>,
+    Query(query): Query<ZipQuery>,
+) -> Result<Response, StatusCode> {
+    let prefix = query
+        .prefix
+        .as_deref()
+        .map(|p| p.trim().trim_matches('/').replace('\\', "/"))
+        .unwrap_or_default();
+    let out_dir = st.out_dir.clone();
+
+    let files = tokio::task::spawn_blocking(move || {
+        let mut collected: Vec<(String, PathBuf, u64)> = Vec::new();
+        let walker = ignore::WalkBuilder::new(&out_dir)
+            .hidden(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
+            .follow_links(false)
+            .build();
+        for dent in walker.flatten() {
+            if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let rel = dent
+                .path()
+                .strip_prefix(&out_dir)
+                .unwrap_or(dent.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.ends_with(".lanbeam.part") || rel.ends_with(".lanbeam.state") {
+                continue;
+            }
+            if !prefix.is_empty() && !rel.starts_with(&prefix) {
+                continue;
+            }
+            if let Ok(meta) = dent.metadata()
+                && meta.len() < u32::MAX as u64
+            {
+                collected.push((rel, dent.path().to_path_buf(), meta.len()));
+            }
+        }
+        collected.sort_by(|a, b| a.0.cmp(&b.0));
+        collected
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, io::Error>>(8);
+    tokio::spawn(async move {
+        if let Err(e) = stream_store_zip(files, tx.clone()).await {
+            let _ = tx.send(Err(e)).await;
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"lanbeam-files.zip\"".to_string(),
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+async fn stream_store_zip(
+    files: Vec<(String, PathBuf, u64)>,
+    tx: mpsc::Sender<std::result::Result<Bytes, io::Error>>,
+) -> io::Result<()> {
+    struct CdEntry {
+        name: Vec<u8>,
+        crc32: u32,
+        size: u32,
+        offset: u32,
+    }
+
+    let mut offset: u64 = 0;
+    let mut cd: Vec<CdEntry> = Vec::with_capacity(files.len());
+    let mut read_buf = vec![0u8; 64 * 1024];
+
+    for (rel_name, path, expected_size) in files {
+        let Ok(mut file) = tokio::fs::File::open(to_extended_path(&path)).await else {
+            continue;
+        };
+        let actual_size = file.metadata().await.map(|m| m.len()).unwrap_or(expected_size);
+        let Ok(size_u32) = u32::try_from(actual_size) else {
+            continue;
+        };
+        let Ok(local_off_u32) = u32::try_from(offset) else {
+            break;
+        };
+        let name_bytes = rel_name.into_bytes();
+        let Ok(name_len) = u16::try_from(name_bytes.len()) else {
+            continue;
+        };
+
+        // Local file header with UTF-8 flag (0x0800) + Data Descriptor flag (0x0008)
+        let mut lfh = Vec::with_capacity(30 + name_bytes.len());
+        lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        lfh.extend_from_slice(&20u16.to_le_bytes());
+        lfh.extend_from_slice(&0x0808u16.to_le_bytes());
+        lfh.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        lfh.extend_from_slice(&0u32.to_le_bytes()); // mtime/date
+        lfh.extend_from_slice(&0u32.to_le_bytes()); // crc in descriptor
+        lfh.extend_from_slice(&0u32.to_le_bytes());
+        lfh.extend_from_slice(&0u32.to_le_bytes());
+        lfh.extend_from_slice(&name_len.to_le_bytes());
+        lfh.extend_from_slice(&0u16.to_le_bytes());
+        lfh.extend_from_slice(&name_bytes);
+        offset += lfh.len() as u64;
+        if tx.send(Ok(Bytes::from(lfh))).await.is_err() {
+            return Ok(());
+        }
+
+        let mut hasher = crc32fast::Hasher::new();
+        let mut streamed: u32 = 0;
+        loop {
+            let n = file.read(&mut read_buf).await?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min((size_u32 - streamed) as usize);
+            if take == 0 {
+                break;
+            }
+            hasher.update(&read_buf[..take]);
+            streamed += take as u32;
+            offset += take as u64;
+            if tx
+                .send(Ok(Bytes::copy_from_slice(&read_buf[..take])))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+        let crc = hasher.finalize();
+
+        let mut dd = Vec::with_capacity(16);
+        dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+        dd.extend_from_slice(&crc.to_le_bytes());
+        dd.extend_from_slice(&streamed.to_le_bytes());
+        dd.extend_from_slice(&streamed.to_le_bytes());
+        offset += dd.len() as u64;
+        if tx.send(Ok(Bytes::from(dd))).await.is_err() {
+            return Ok(());
+        }
+
+        cd.push(CdEntry {
+            name: name_bytes,
+            crc32: crc,
+            size: streamed,
+            offset: local_off_u32,
+        });
+    }
+
+    let cd_offset = u32::try_from(offset).unwrap_or(u32::MAX);
+    let mut cd_bytes = Vec::new();
+    for entry in &cd {
+        let name_len = entry.name.len() as u16;
+        cd_bytes.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd_bytes.extend_from_slice(&20u16.to_le_bytes());
+        cd_bytes.extend_from_slice(&20u16.to_le_bytes());
+        cd_bytes.extend_from_slice(&0x0808u16.to_le_bytes());
+        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+        cd_bytes.extend_from_slice(&0u32.to_le_bytes());
+        cd_bytes.extend_from_slice(&entry.crc32.to_le_bytes());
+        cd_bytes.extend_from_slice(&entry.size.to_le_bytes());
+        cd_bytes.extend_from_slice(&entry.size.to_le_bytes());
+        cd_bytes.extend_from_slice(&name_len.to_le_bytes());
+        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+        cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+        cd_bytes.extend_from_slice(&0u32.to_le_bytes());
+        cd_bytes.extend_from_slice(&entry.offset.to_le_bytes());
+        cd_bytes.extend_from_slice(&entry.name);
+    }
+
+    let cd_size = cd_bytes.len() as u32;
+    let count = u16::try_from(cd.len()).unwrap_or(u16::MAX);
+    cd_bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+    cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+    cd_bytes.extend_from_slice(&count.to_le_bytes());
+    cd_bytes.extend_from_slice(&count.to_le_bytes());
+    cd_bytes.extend_from_slice(&cd_size.to_le_bytes());
+    cd_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    let _ = tx.send(Ok(Bytes::from(cd_bytes))).await;
+    Ok(())
 }
 
 async fn api_download_self() -> Result<Response, StatusCode> {
@@ -268,11 +544,18 @@ async fn api_upload_raw(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
+    let content_len_hint = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(256 * 1024);
+    let buf_cap = content_len_hint.clamp(8 * 1024, 1024 * 1024);
+
     let part_path = PathBuf::from(format!("{}.lanbeam.part", final_path.display()));
     let file = tokio::fs::File::create(to_extended_path(&part_path))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    let mut writer = BufWriter::with_capacity(buf_cap, file);
 
     let stream = request
         .into_body()
@@ -317,6 +600,49 @@ async fn api_open_folder(
     }
     let _ = open::that(&st.out_dir);
     StatusCode::OK
+}
+
+async fn api_pick_path(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<PickPathRequest>,
+) -> Result<Json<PickPathResponse>, StatusCode> {
+    if !addr.ip().is_loopback() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    #[cfg(windows)]
+    {
+        let kind = req.kind;
+        let picked = tokio::task::spawn_blocking(move || pick_windows_path(&kind))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Json(PickPathResponse { path: picked }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = req;
+        Err(StatusCode::NOT_IMPLEMENTED)
+    }
+}
+
+#[cfg(windows)]
+fn pick_windows_path(kind: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = if kind == "folder" {
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select folder to send via LANBeam'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+    } else {
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select file to send via LANBeam'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+    };
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
 }
 
 async fn api_send_peer(
@@ -413,6 +739,18 @@ async fn api_ws(ws: WebSocketUpgrade, State(st): State<WebState>) -> impl IntoRe
     })
 }
 
+fn percent_encode_utf8(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
@@ -450,6 +788,7 @@ mod tests {
             out_dir: dir.clone(),
             web_port: port,
             quic_port: 53319,
+            pin: "123-456".into(),
             registry: PeerRegistry::new(),
             progress_tx: ptx,
             snippets: Arc::new(RwLock::new(Vec::new())),
@@ -472,25 +811,79 @@ mod tests {
         stream.read_to_string(&mut resp).await.unwrap();
         assert!(resp.starts_with("HTTP/1.1 200"));
         assert_eq!(std::fs::read(dir.join("sub/test.txt")).unwrap(), b"hello world");
+
+        // Verify streaming ZIP download includes sub/test.txt with PKZIP signature
+        let mut zstream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        zstream
+            .write_all(b"GET /api/download-zip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut zbytes = Vec::new();
+        zstream.read_to_end(&mut zbytes).await.unwrap();
+        let header_end = zbytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let headers_str = String::from_utf8_lossy(&zbytes[..header_end]);
+        assert!(headers_str.starts_with("HTTP/1.1 200"));
+        let raw_body = &zbytes[header_end..];
+        let zip_body = if headers_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            let mut decoded = Vec::new();
+            let mut pos = 0;
+            while pos < raw_body.len() {
+                let line_end = raw_body[pos..].windows(2).position(|w| w == b"\r\n").unwrap() + pos;
+                let size_hex = std::str::from_utf8(&raw_body[pos..line_end]).unwrap().trim();
+                let chunk_len = usize::from_str_radix(size_hex, 16).unwrap();
+                pos = line_end + 2;
+                if chunk_len == 0 {
+                    break;
+                }
+                decoded.extend_from_slice(&raw_body[pos..pos + chunk_len]);
+                pos += chunk_len + 2;
+            }
+            decoded
+        } else {
+            raw_body.to_vec()
+        };
+        assert!(zip_body.starts_with(b"PK\x03\x04"));
+        assert!(zip_body.windows(12).any(|w| w == b"sub/test.txt"));
+        assert!(zip_body.windows(11).any(|w| w == b"hello world"));
+        assert!(zip_body.windows(4).any(|w| w == b"PK\x05\x06"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn non_loopback_rejected_for_open_folder_and_send_peer() {
+    async fn non_loopback_rejected_for_host_only_endpoints() {
         let (ptx, _) = broadcast::channel(4);
         let state = WebState {
             out_dir: std::env::temp_dir(),
             web_port: 8080,
             quic_port: 53319,
+            pin: "777-888".into(),
             registry: PeerRegistry::new(),
             progress_tx: ptx,
             snippets: Arc::new(RwLock::new(Vec::new())),
         };
         let remote = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), 12345));
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345));
+
+        let remote_info = api_info(ConnectInfo(remote), State(state.clone())).await;
+        assert!(remote_info.0.pin.is_none());
+        let local_info = api_info(ConnectInfo(local), State(state.clone())).await;
+        assert_eq!(local_info.0.pin.as_deref(), Some("777-888"));
+
         assert_eq!(
             api_open_folder(ConnectInfo(remote), State(state.clone())).await,
             StatusCode::FORBIDDEN
         );
+        assert_eq!(
+            api_delete_file(ConnectInfo(remote), State(state.clone()), Path("x.txt".into())).await,
+            StatusCode::FORBIDDEN
+        );
+        let pick_res = api_pick_path(
+            ConnectInfo(remote),
+            Json(PickPathRequest { kind: "file".into() }),
+        )
+        .await;
+        assert!(matches!(pick_res, Err(StatusCode::FORBIDDEN)));
         let res = api_send_peer(
             ConnectInfo(remote),
             State(state),

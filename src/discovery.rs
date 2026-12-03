@@ -114,6 +114,22 @@ impl DiscoveredPeer {
         self.candidate_routes(local_nics).into_iter().next()
     }
 
+    /// Returns `true` if this peer announcement originated from another process on the same host.
+    pub fn is_self_host(&self, local_hostname: &str, local_nics: &[LocalNicInfo]) -> bool {
+        if !self.hostname.eq_ignore_ascii_case(local_hostname) {
+            return false;
+        }
+        let local_ips: HashSet<Ipv4Addr> = local_nics.iter().map(|n| n.ip).collect();
+        let mut any_ip = false;
+        for ip in self.ips.iter().chain(self.link_local_ips.iter()) {
+            any_ip = true;
+            if !local_ips.contains(ip) && !ip.is_loopback() {
+                return false;
+            }
+        }
+        any_ip
+    }
+
     pub fn fingerprint_bytes(&self) -> Option<[u8; 32]> {
         let raw = hex::decode(&self.fingerprint_hex).ok()?;
         if raw.len() == 32 {
@@ -224,6 +240,12 @@ impl PeerRegistry {
     }
 }
 
+pub fn local_hostname() -> String {
+    hostname::get()
+        .map(|h| h.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "unknown-pc".to_string())
+}
+
 /// Spawns the hot-plug multi-NIC UDP multicast discovery listener and announcer.
 pub fn spawn_discovery(
     self_peer_id: String,
@@ -232,9 +254,7 @@ pub fn spawn_discovery(
     fingerprint_hex: String,
     registry: PeerRegistry,
 ) {
-    let hostname = hostname::get()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "unknown-pc".to_string());
+    let hostname = local_hostname();
 
     // Listener task
     let self_id_rx = self_peer_id.clone();
@@ -411,5 +431,29 @@ mod tests {
         )
         .await;
         assert!(reg.list_active().await.is_empty());
+    }
+
+    #[test]
+    fn self_host_detection_matches_local_hostname_and_ips() {
+        let local_nics = vec![LocalNicInfo {
+            name: "Wi-Fi".into(),
+            ip: Ipv4Addr::new(172, 31, 118, 236),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            is_link_local: false,
+        }];
+        let self_peer = DiscoveredPeer {
+            peer_id: "self1".into(),
+            hostname: "MyLaptop".into(),
+            quic_port: 53319,
+            web_port: 8080,
+            fingerprint_hex: "00".repeat(32),
+            ips: vec![Ipv4Addr::new(172, 31, 118, 236)],
+            link_local_ips: vec![],
+            observed_ips: vec![],
+            last_seen: Instant::now(),
+            has_direct_ethernet: false,
+        };
+        assert!(self_peer.is_self_host("mylaptop", &local_nics));
+        assert!(!self_peer.is_self_host("OtherPC", &local_nics));
     }
 }
