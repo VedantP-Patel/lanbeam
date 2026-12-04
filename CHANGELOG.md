@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.2
+### QUIC Diagnostics, Windows Safe UDP Auto-Recovery & Cross-Mode 200+ GB Resume
+- **Real Inner `ConnectionError` Unwrapping & Explicit `401` PIN Errors**: Mapped Quinn's opaque `"connection lost"` stream errors (`ReadError::ConnectionLost`, `WriteError::ConnectionLost`, `ConnectionError`) via `map_quinn_connection_error()` to surface exact causes (`TimedOut` firewall/USO hints, `Reset`, `TransportError`, or `401` `AuthFailed`), while having the receiver explicitly close with `VarInt(401)` (`b"Invalid Pairing PIN"`) and broadcast receiver-side failure details.
+- **RFC-Safe Initial MTU & Automatic Safe UDP Fallback (`--no-gso`)**: Switched `initial_mtu` from `1452` to `1200` and capped `MtuDiscoveryConfig::upper_bound` at `1472` on standard MTU `1500` links, added startup control-frame timeouts (`12s` PAKE / `25s` acceptance), and added automatic retry in Safe UDP mode (`enable_segmentation_offload(false)` bypassing Windows `UDP_SEND_MSG_SIZE` USO offloading, `conns = 1`, alternate route rotation) when a transient QUIC/UDP drop occurs (`--no-gso` CLI flag + **Safe UDP mode** UI toggle).
+- **Non-Blocking Background Manifest Indexing**: `POST /api/send-peer` now returns `202 Accepted` immediately and runs `build_manifest()` inside background `spawn_blocking`, streaming indexing progress over `/ws`.
+- **Cross-Mode HTTP <-> QUIC 200+ GB Resume & `FileAllocationInfo` Preallocation**: Extended `POST /api/preflight-upload` with `skip_paths` checking existing `(rel_path, size, mtime_secs)` entries (subtracting skipped bytes from free-space requirements), added contiguous NTFS cluster preallocation + `X-Mtime-Secs` preservation in `PUT /api/upload-raw` so HTTP and `lanbeam/5` QUIC seamlessly resume each other without `(1)` duplicates, and added real elapsed transfer speed reporting to `PUT /api/upload-bundle`.
+- **Web UI Polish**: Cleared stale `"Indexing files..."` / byte labels when `/ws` reports an error and hid `0.0 MB/s (0.00 Gbps)` on instant completions.
+
 ## v0.5.1
 ### Protocol, WinSock & 200+ GB Resilience
 - **`lanbeam/5` ALPN & Skip-Identical Resume**: Framed `(requested_conns: u8, skip_identical: bool)` after `manifest` (retaining `lanbeam/4..1` compatibility). When resuming an interrupted 200+ GB folder with `ConflictPolicy::Rename`, identical files already present at the destination (`size` + `mtime_secs`) are skipped without creating `(1)` duplicates or re-reading them.

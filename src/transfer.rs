@@ -22,8 +22,9 @@ use crate::manifest::{
 };
 use crate::transport::{
     ALPN_BENCH_V2, ALPN_V3, ALPN_V4, ALPN_V5, CongestionMode, ExtraQuicEndpoints,
-    bind_extra_quic_endpoints, connect_to_peer_with_alpn, negotiated_bench, negotiated_bench_v2,
-    negotiated_v2, negotiated_v3, negotiated_v4, negotiated_v5,
+    bind_extra_quic_endpoints, connect_to_peer_with_options, map_quinn_connection_error,
+    negotiated_bench, negotiated_bench_v2, negotiated_v2, negotiated_v3, negotiated_v4,
+    negotiated_v5,
 };
 use crate::win_sys::{
     TransferPowerAndTimerGuard, apply_mtime_on_handle, check_disk_limits, open_sequential_read,
@@ -73,6 +74,7 @@ pub struct StripeTarget {
     pub cc: CongestionMode,
     pub conns: usize,
     pub skip_identical: bool,
+    pub safe_udp: bool,
 }
 
 /// Optional configuration allowing the receiver to bind ephemeral extra UDP sockets for `lanbeam/3`.
@@ -339,17 +341,45 @@ impl ReadHandlePool {
     }
 }
 
+fn map_conn_err(stage: &str, e: quinn::ConnectionError) -> LanBeamError {
+    map_quinn_connection_error(stage, &e)
+}
+
+fn map_write_err(stage: &str, e: quinn::WriteError) -> LanBeamError {
+    match e {
+        quinn::WriteError::ConnectionLost(ce) => map_quinn_connection_error(stage, &ce),
+        other => LanBeamError::Protocol(format!("{stage}: {other}")),
+    }
+}
+
+fn map_read_exact_err(stage: &str, e: quinn::ReadExactError) -> LanBeamError {
+    match e {
+        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(ce)) => {
+            map_quinn_connection_error(stage, &ce)
+        }
+        other => LanBeamError::Protocol(format!("{stage}: {other}")),
+    }
+}
+
 async fn write_framed<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<()> {
+    write_framed_stage("control stream write", send, msg).await
+}
+
+async fn write_framed_stage<T: Serialize>(
+    stage: &str,
+    send: &mut SendStream,
+    msg: &T,
+) -> Result<()> {
     let bytes = bincode::serialize(msg)
-        .map_err(|e| LanBeamError::Protocol(format!("serialize failed: {e}")))?;
+        .map_err(|e| LanBeamError::Protocol(format!("{stage} serialize failed: {e}")))?;
     let len = u32::try_from(bytes.len())
-        .map_err(|_| LanBeamError::Protocol("framed message too large".into()))?;
+        .map_err(|_| LanBeamError::Protocol(format!("{stage}: framed message too large")))?;
     send.write_all(&len.to_be_bytes())
         .await
-        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        .map_err(|e| map_write_err(stage, e))?;
     send.write_all(&bytes)
         .await
-        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        .map_err(|e| map_write_err(stage, e))?;
     Ok(())
 }
 
@@ -357,14 +387,23 @@ async fn read_framed<T: for<'de> Deserialize<'de>>(
     recv: &mut RecvStream,
     max_bytes: usize,
 ) -> Result<T> {
+    read_framed_stage("control stream read", recv, max_bytes).await
+}
+
+async fn read_framed_stage<T: for<'de> Deserialize<'de>>(
+    stage: &str,
+    recv: &mut RecvStream,
+    max_bytes: usize,
+) -> Result<T> {
     let mut first = [0u8; 1];
     recv.read_exact(&mut first)
         .await
-        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
-    read_framed_with_first_byte(recv, first[0], max_bytes).await
+        .map_err(|e| map_read_exact_err(stage, e))?;
+    read_framed_with_first_byte_stage(stage, recv, first[0], max_bytes).await
 }
 
-async fn read_framed_with_first_byte<T: for<'de> Deserialize<'de>>(
+async fn read_framed_with_first_byte_stage<T: for<'de> Deserialize<'de>>(
+    stage: &str,
     recv: &mut RecvStream,
     first_byte: u8,
     max_bytes: usize,
@@ -372,19 +411,19 @@ async fn read_framed_with_first_byte<T: for<'de> Deserialize<'de>>(
     let mut rest3 = [0u8; 3];
     recv.read_exact(&mut rest3)
         .await
-        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        .map_err(|e| map_read_exact_err(stage, e))?;
     let len = u32::from_be_bytes([first_byte, rest3[0], rest3[1], rest3[2]]) as usize;
     if len > max_bytes {
         return Err(LanBeamError::Protocol(format!(
-            "framed message {len} exceeds limit {max_bytes}"
+            "{stage}: framed message {len} exceeds limit {max_bytes}"
         )));
     }
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf)
         .await
-        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        .map_err(|e| map_read_exact_err(stage, e))?;
     bincode::deserialize(&buf)
-        .map_err(|e| LanBeamError::Protocol(format!("deserialize failed: {e}")))
+        .map_err(|e| LanBeamError::Protocol(format!("{stage} deserialize failed: {e}")))
 }
 
 async fn connect_secondary_connections(
@@ -407,13 +446,14 @@ async fn connect_secondary_connections(
             if let Some(ep_port) = extra_port
                 && let Ok(Ok(pair)) = tokio::time::timeout(
                     Duration::from_millis(900),
-                    connect_to_peer_with_alpn(
+                    connect_to_peer_with_options(
                         target.peer_ip,
                         ep_port,
                         target.local_bind_ip,
                         target.expected_fp,
                         target.cc,
                         vec![alpn_c.clone()],
+                        target.safe_udp,
                     ),
                 )
                 .await
@@ -423,13 +463,14 @@ async fn connect_secondary_connections(
             let (ep, conn) = match joined {
                 Some(pair) => pair,
                 None => {
-                    connect_to_peer_with_alpn(
+                    connect_to_peer_with_options(
                         target.peer_ip,
                         target.primary_port,
                         target.local_bind_ip,
                         target.expected_fp,
                         target.cc,
                         vec![alpn_c],
+                        target.safe_udp,
                     )
                     .await
                     .ok()?
@@ -652,10 +693,14 @@ pub async fn send_batch_striped(
     let start_time = Instant::now();
 
     // 1. Control stream: SPAKE2 mutual authentication + Manifest exchange
-    let (mut ctrl_send, mut ctrl_recv) = conn
-        .open_bi()
+    let (mut ctrl_send, mut ctrl_recv) = tokio::time::timeout(Duration::from_secs(12), conn.open_bi())
         .await
-        .map_err(|e| LanBeamError::Protocol(format!("open control stream: {e}")))?;
+        .map_err(|_| {
+            LanBeamError::TransientTransport(
+                "open control stream: timed out waiting for peer QUIC response".into(),
+            )
+        })?
+        .map_err(|e| map_conn_err("open control stream", e))?;
 
     let is_v5 = negotiated_v5(conn);
     let is_v4 = negotiated_v4(conn);
@@ -665,20 +710,40 @@ pub async fn send_batch_striped(
     let skip_identical: bool = stripe.as_ref().is_some_and(|t| t.skip_identical);
 
     let pake = PakeSender::start(pin);
-    write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
-    let peer_pake_msg: Vec<u8> = read_framed(&mut ctrl_recv, 4096).await?;
+    write_framed_stage("PAKE outbound", &mut ctrl_send, &pake.outbound_msg).await?;
+    let peer_pake_msg: Vec<u8> = tokio::time::timeout(
+        Duration::from_secs(12),
+        read_framed_stage("PAKE response", &mut ctrl_recv, 4096),
+    )
+    .await
+    .map_err(|_| {
+        LanBeamError::TransientTransport(
+            "PAKE response: timed out (UDP packets may be blocked or dropped by GSO/USO offload)"
+                .into(),
+        )
+    })??;
     let confirm_tag = pake.finish(&peer_pake_msg)?;
-    write_framed(&mut ctrl_send, &confirm_tag).await?;
-    write_framed(&mut ctrl_send, manifest).await?;
+    write_framed_stage("PAKE confirm", &mut ctrl_send, &confirm_tag).await?;
+    write_framed_stage("manifest write", &mut ctrl_send, manifest).await?;
     if is_v5 {
-        write_framed(&mut ctrl_send, &(requested_conns, skip_identical)).await?;
+        write_framed_stage("v5 negotiation", &mut ctrl_send, &(requested_conns, skip_identical)).await?;
     } else if is_v4 {
-        write_framed(&mut ctrl_send, &requested_conns).await?;
+        write_framed_stage("v4 negotiation", &mut ctrl_send, &requested_conns).await?;
     }
 
-    let acceptance: ReceiverAcceptance = read_framed(&mut ctrl_recv, 16 * 1024 * 1024).await?;
+    let acceptance: ReceiverAcceptance = tokio::time::timeout(
+        Duration::from_secs(25),
+        read_framed_stage("receiver acceptance", &mut ctrl_recv, 16 * 1024 * 1024),
+    )
+    .await
+    .map_err(|_| {
+        LanBeamError::TransientTransport(
+            "receiver acceptance: timed out sending manifest burst (possible Windows USO/GSO or firewall UDP drop)"
+                .into(),
+        )
+    })??;
     if !acceptance.accepted {
-        let reason = match read_framed::<String>(&mut ctrl_recv, 4096).await {
+        let reason = match read_framed_stage::<String>("rejection reason", &mut ctrl_recv, 4096).await {
             Ok(msg) if !msg.is_empty() => msg,
             _ => return Err(LanBeamError::Rejected),
         };
@@ -689,7 +754,14 @@ pub async fn send_batch_striped(
     let mut extra_endpoints = Vec::new();
     let mut extra_conns = Vec::new();
     if is_striped_proto {
-        let stripe_info: SessionStripeInfo = read_framed(&mut ctrl_recv, 4096).await?;
+        let stripe_info: SessionStripeInfo = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_framed_stage("stripe session info", &mut ctrl_recv, 4096),
+        )
+        .await
+        .map_err(|_| {
+            LanBeamError::TransientTransport("stripe session info: timed out".into())
+        })??;
         if let Some(target) = stripe.as_ref()
             && target.conns > 1
         {
@@ -964,7 +1036,7 @@ async fn send_batch_v2(
                     let mut chunks = [Bytes::copy_from_slice(&header), payload_bytes];
                     send.write_all_chunks(&mut chunks)
                         .await
-                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                        .map_err(|e| map_write_err("large chunk write", e))?;
                 }
 
                 loop {
@@ -1041,12 +1113,12 @@ async fn send_batch_v2(
                     let mut chunks = [Bytes::copy_from_slice(&header), Bytes::from(payload)];
                     send.write_all_chunks(&mut chunks)
                         .await
-                        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                        .map_err(|e| map_write_err("micro-bundle write", e))?;
                 }
 
                 send.write_all(&[FRAME_EOF])
                     .await
-                    .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                    .map_err(|e| map_write_err("worker EOF write", e))?;
                 send.finish()
                     .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
                 Ok::<(), LanBeamError>(())
@@ -1085,7 +1157,7 @@ async fn send_batch_v2(
                             }
                         }
                         Err(quinn::ReadExactError::FinishedEarly(_)) => break,
-                        Err(e) => return Err(LanBeamError::Protocol(e.to_string())),
+                        Err(e) => return Err(map_read_exact_err("worker ACK read", e)),
                     }
                 }
                 Ok::<(), LanBeamError>(())
@@ -1650,24 +1722,24 @@ pub async fn receive_connection_with_sessions(
     let (mut ctrl_send, mut ctrl_recv) = conn
         .accept_bi()
         .await
-        .map_err(|e| LanBeamError::Protocol(format!("accept control stream: {e}")))?;
+        .map_err(|e| map_conn_err("accept control stream", e))?;
 
     let mut first = [0u8; 1];
     ctrl_recv
         .read_exact(&mut first)
         .await
-        .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+        .map_err(|e| map_read_exact_err("control first byte", e))?;
     if first[0] == MAGIC_JOIN {
         let mut token = [0u8; 16];
         ctrl_recv
             .read_exact(&mut token)
             .await
-            .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+            .map_err(|e| map_read_exact_err("join token read", e))?;
         if let Some(tx) = sessions.get(&token) {
             ctrl_send
                 .write_all(&[1u8])
                 .await
-                .map_err(|e| LanBeamError::Protocol(e.to_string()))?;
+                .map_err(|e| map_write_err("join ack", e))?;
             let _ = ctrl_send.finish();
             tx.send(conn)
                 .await
@@ -1679,11 +1751,27 @@ pub async fn receive_connection_with_sessions(
     }
 
     let peer_pake_msg: Vec<u8> =
-        read_framed_with_first_byte(&mut ctrl_recv, first[0], 4096).await?;
+        read_framed_with_first_byte_stage("receiver PAKE init", &mut ctrl_recv, first[0], 4096)
+            .await?;
     let pake = PakeReceiver::start(pin);
-    write_framed(&mut ctrl_send, &pake.outbound_msg).await?;
-    let peer_tag: [u8; 32] = read_framed(&mut ctrl_recv, 64).await?;
-    pake.finish_and_verify(&peer_pake_msg, &peer_tag)?;
+    write_framed_stage("receiver PAKE msg", &mut ctrl_send, &pake.outbound_msg).await?;
+    let peer_tag: [u8; 32] = read_framed_stage("receiver PAKE tag", &mut ctrl_recv, 64).await?;
+    if let Err(err) = pake.finish_and_verify(&peer_pake_msg, &peer_tag) {
+        conn.close(quinn::VarInt::from_u32(401), b"Invalid Pairing PIN");
+        if let Some(ptx) = &progress_tx {
+            let _ = ptx.send(TransferProgress {
+                direction: "receive".into(),
+                bytes_done: 0,
+                total_bytes: 0,
+                speed_mbps: 0.0,
+                current_file: "Authentication failed".into(),
+                finished: true,
+                error: Some("Incoming QUIC transfer rejected: invalid Pairing PIN".into()),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        return Err(err);
+    }
 
     if is_bench {
         return receive_benchmark_after_pake(
@@ -1699,11 +1787,12 @@ pub async fn receive_connection_with_sessions(
         .map(ReceiveOutcome::Completed);
     }
 
-    let manifest: TransferManifest = read_framed(&mut ctrl_recv, 32 * 1024 * 1024).await?;
+    let manifest: TransferManifest =
+        read_framed_stage("receiver manifest", &mut ctrl_recv, 32 * 1024 * 1024).await?;
     let (requested_conns, skip_identical): (u8, bool) = if is_v5 {
-        read_framed(&mut ctrl_recv, 32).await?
+        read_framed_stage("receiver v5 flags", &mut ctrl_recv, 32).await?
     } else if is_v4 {
-        (read_framed(&mut ctrl_recv, 16).await?, false)
+        (read_framed_stage("receiver v4 conns", &mut ctrl_recv, 16).await?, false)
     } else if is_v3 {
         (4, false)
     } else {
@@ -2484,7 +2573,7 @@ pub async fn send_benchmark_striped(
                             );
                         }
                         Err(quinn::ReadExactError::FinishedEarly(_)) => break,
-                        Err(e) => return Err(LanBeamError::Protocol(e.to_string())),
+                        Err(e) => return Err(map_read_exact_err("worker ACK read", e)),
                     }
                 }
                 Ok::<(), LanBeamError>(())
@@ -2906,7 +2995,10 @@ mod tests {
             send_batch(&conn, &manifest, "999-000", 2, false, None),
             recv_task
         );
-        assert!(send_res.is_err());
+        assert!(
+            matches!(send_res, Err(LanBeamError::AuthFailed)),
+            "expected explicit AuthFailed on wrong PIN, got: {send_res:?}"
+        );
         assert!(matches!(recv_res.unwrap(), Err(LanBeamError::AuthFailed)));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3229,6 +3321,7 @@ mod tests {
             cc: CongestionMode::Cubic,
             conns: 4,
             skip_identical: false,
+            safe_udp: false,
         };
 
         let (send_res, recv_res) = tokio::join!(
@@ -3382,6 +3475,7 @@ mod tests {
             cc: CongestionMode::Cubic,
             conns: 6,
             skip_identical: false,
+            safe_udp: false,
         };
 
         let (send_res, recv_res) = tokio::join!(
@@ -3469,6 +3563,7 @@ mod tests {
                 cc: CongestionMode::Cubic,
                 conns: 2,
                 skip_identical: true,
+                safe_udp: false,
             }),
             &first_manifest,
             pin,
@@ -3538,6 +3633,7 @@ mod tests {
                 cc: CongestionMode::Cubic,
                 conns: 2,
                 skip_identical: true,
+                safe_udp: false,
             }),
             &full_manifest,
             pin,
@@ -3556,6 +3652,67 @@ mod tests {
             std::fs::read(dst_dir.join("src/new_only.bin")).unwrap(),
             b"brand-new-payload"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn safe_udp_transport_connects_and_transfers_without_gso() {
+        let id = Arc::new(NodeIdentity::generate().unwrap());
+        let (port, mut rx) = start_quic_servers(&id, 0, CongestionMode::Cubic).unwrap();
+        let pin = "314-159";
+
+        let base = std::env::temp_dir().join("lanbeam_safe_udp_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+            .map(|i| ((i * 23 + 3) % 251) as u8)
+            .collect();
+        std::fs::write(src_dir.join("safe.bin"), &payload).unwrap();
+
+        let dst_c = dst_dir.clone();
+        let recv_task = tokio::spawn(async move {
+            let conn = rx.recv().await.unwrap();
+            receive_connection(conn, &dst_c, pin, ConflictPolicy::Overwrite, None).await
+        });
+
+        let manifest = build_manifest(&[src_dir.join("safe.bin")]).unwrap();
+        let (chosen, ep, conn) = crate::transport::connect_with_options_fallback(
+            &[(Ipv4Addr::LOCALHOST, Some(Ipv4Addr::LOCALHOST))],
+            port,
+            Some(id.fingerprint),
+            CongestionMode::Cubic,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen, Ipv4Addr::LOCALHOST);
+        send_batch_striped(
+            &conn,
+            Some(StripeTarget {
+                peer_ip: chosen,
+                local_bind_ip: Some(Ipv4Addr::LOCALHOST),
+                primary_port: port,
+                expected_fp: Some(id.fingerprint),
+                cc: CongestionMode::Cubic,
+                conns: 1,
+                skip_identical: true,
+                safe_udp: true,
+            }),
+            &manifest,
+            pin,
+            4,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        ep.wait_idle().await;
+        recv_task.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(dst_dir.join("safe.bin")).unwrap(), payload);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

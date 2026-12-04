@@ -64,6 +64,9 @@ pub enum Commands {
         /// Skip files that already exist identically on the receiver (matching size and mtime)
         #[arg(long)]
         skip_identical: bool,
+        /// Safe UDP mode: disable Windows GSO/USO and PMTU probing (1200-byte MTU) for problematic NIC/filter drivers
+        #[arg(long)]
+        no_gso: bool,
     },
 
     /// Receive files over QUIC from a sender on the LAN / Direct Ethernet
@@ -137,5 +140,8 @@ pub enum Commands {
         /// Number of parallel QUIC connections
         #[arg(long, default_value_t = 6)]
         conns: usize,
+        /// Safe UDP mode: disable UDP Segmentation Offload (GSO/USO) and PMTU probing
+        #[arg(long)]
+        no_gso: bool,
     },
 }

@@ -29,10 +29,12 @@ use crate::transfer::{
     send_benchmark_striped,
 };
 use crate::transport::{
-    ALPN_BENCH, ALPN_BENCH_V2, CongestionMode, connect_with_alpn_fallback, connect_with_fallback,
+    ALPN_BENCH, ALPN_BENCH_V2, CongestionMode, connect_with_alpn_fallback,
+    connect_with_options_fallback,
 };
 use crate::win_sys::{
-    check_disk_limits, disk_status, rename_with_retry, save_saved_out_dir, to_extended_path,
+    apply_mtime_on_handle, check_disk_limits, disk_status, preallocate_file_clusters,
+    rename_with_retry, save_saved_out_dir, to_extended_path,
 };
 
 #[derive(RustEmbed)]
@@ -99,9 +101,21 @@ struct SetOutDirResponse {
 }
 
 #[derive(Deserialize)]
+struct PreflightFileEntry {
+    rel_path: String,
+    size: u64,
+    #[serde(default)]
+    mtime_secs: i64,
+}
+
+#[derive(Deserialize)]
 struct PreflightUploadRequest {
     total_bytes: u64,
     max_single_file: u64,
+    #[serde(default)]
+    files: Vec<PreflightFileEntry>,
+    #[serde(default)]
+    skip_identical: bool,
 }
 
 #[derive(Serialize)]
@@ -109,6 +123,7 @@ struct PreflightUploadResponse {
     ok: bool,
     available_bytes: u64,
     is_fat32: bool,
+    skip_paths: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -151,6 +166,8 @@ struct SendPeerRequest {
     pin: String,
     #[serde(default)]
     skip_identical: Option<bool>,
+    #[serde(default)]
+    safe_udp: Option<bool>,
 }
 
 /// Binds an available HTTP port, scanning `preferred..preferred+20` and falling back to `0`.
@@ -219,7 +236,7 @@ async fn pna_upload_cors_middleware(req: Request, next: axum::middleware::Next) 
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type, X-Rel-Path"),
+        HeaderValue::from_static("Content-Type, X-Rel-Path, X-Mtime-Secs"),
     );
     headers.insert(
         header::HeaderName::from_static("access-control-allow-private-network"),
@@ -719,10 +736,44 @@ async fn api_preflight_upload(
     Json(req): Json<PreflightUploadRequest>,
 ) -> Result<Json<PreflightUploadResponse>, (StatusCode, String)> {
     let out_dir = st.out_dir.read().await.clone();
-    let (avail, fat32) = tokio::task::spawn_blocking(move || -> crate::error::Result<(u64, bool)> {
-        check_disk_limits(&out_dir, req.total_bytes, req.max_single_file)?;
-        Ok(disk_status(&out_dir)?)
-    })
+    let (avail, fat32, skip_paths) = tokio::task::spawn_blocking(
+        move || -> crate::error::Result<(u64, bool, Vec<String>)> {
+            let mut skip_paths = Vec::new();
+            let mut skipped_bytes = 0u64;
+            let mut max_needed_single = if req.files.is_empty() {
+                req.max_single_file
+            } else {
+                0
+            };
+
+            for f in &req.files {
+                let mut is_identical = false;
+                if req.skip_identical
+                    && f.mtime_secs > 0
+                    && let Ok(safe_rel) = sanitize_rel_path(&f.rel_path)
+                    && let Ok(meta) = std::fs::metadata(to_extended_path(&out_dir.join(&safe_rel)))
+                    && meta.is_file()
+                    && meta.len() == f.size
+                    && let Ok(mod_time) = meta.modified()
+                    && let Ok(dur) = mod_time.duration_since(std::time::UNIX_EPOCH)
+                    && dur.as_secs().abs_diff(f.mtime_secs as u64) <= 2
+                {
+                    is_identical = true;
+                }
+                if is_identical {
+                    skip_paths.push(f.rel_path.clone());
+                    skipped_bytes = skipped_bytes.saturating_add(f.size);
+                } else if f.size > max_needed_single {
+                    max_needed_single = f.size;
+                }
+            }
+
+            let remaining_needed = req.total_bytes.saturating_sub(skipped_bytes);
+            check_disk_limits(&out_dir, remaining_needed, max_needed_single)?;
+            let (avail, fat32) = disk_status(&out_dir)?;
+            Ok((avail, fat32, skip_paths))
+        },
+    )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(disk_limit_http_error)?;
@@ -731,6 +782,7 @@ async fn api_preflight_upload(
         ok: true,
         available_bytes: avail,
         is_fat32: fat32,
+        skip_paths,
     }))
 }
 
@@ -811,16 +863,21 @@ async fn api_upload_raw(
         .and_then(|v| v.to_str().ok())
         .map(percent_decode)
         .unwrap_or_else(|| "upload.bin".to_string());
+    let mtime_secs = headers
+        .get("x-mtime-secs")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
 
     let safe_rel =
         sanitize_rel_path(&raw_rel).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let out_dir = st.out_dir.read().await.clone();
-
-    if let Some(content_len) = headers
+    let content_len_opt = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-    {
+        .and_then(|s| s.parse::<u64>().ok());
+
+    if let Some(content_len) = content_len_opt {
         let out_c = out_dir.clone();
         tokio::task::spawn_blocking(move || check_disk_limits(&out_c, content_len, content_len))
             .await
@@ -841,10 +898,8 @@ async fn api_upload_raw(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
-    let content_len_hint = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
+    let content_len_hint = content_len_opt
+        .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(256 * 1024);
     let buf_cap = content_len_hint.clamp(8 * 1024, 1024 * 1024);
 
@@ -853,10 +908,25 @@ async fn api_upload_raw(
     let mut cleanup_guard = PartFileCleanupGuard {
         path: Some(part_path.clone()),
     };
-    let file = tokio::fs::File::create(to_extended_path(&part_path))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let part_for_create = part_path.clone();
+    let prealloc_size = content_len_opt.unwrap_or(0);
+    let std_file = tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(to_extended_path(&part_for_create))?;
+        if prealloc_size >= 1024 * 1024 {
+            let _ = preallocate_file_clusters(&f, prealloc_size);
+        }
+        Ok(f)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let file = tokio::fs::File::from_std(std_file);
     let mut writer = BufWriter::with_capacity(buf_cap, file);
+    let started = std::time::Instant::now();
 
     let stream = request
         .into_body()
@@ -870,7 +940,17 @@ async fn api_upload_raw(
         .flush()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    drop(writer);
+    let tokio_file = writer.into_inner();
+    let std_done = tokio_file.into_std().await;
+    if mtime_secs > 0 {
+        let _ = tokio::task::spawn_blocking(move || {
+            apply_mtime_on_handle(&std_done, mtime_secs);
+            drop(std_done);
+        })
+        .await;
+    } else {
+        drop(std_done);
+    }
 
     let final_clone = final_path.clone();
     let part_clone = part_path.clone();
@@ -880,11 +960,13 @@ async fn api_upload_raw(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     cleanup_guard.disarm();
 
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    let speed_mbps = (written as f64 / (1024.0 * 1024.0)) / secs;
     let _ = st.progress_tx.send(TransferProgress {
         direction: "browser-upload".into(),
         bytes_done: written,
         total_bytes: written,
-        speed_mbps: 0.0,
+        speed_mbps,
         current_file: raw_rel,
         finished: true,
         error: None,
@@ -927,6 +1009,7 @@ async fn api_upload_bundle(
     body: Bytes,
 ) -> Result<Json<UploadBundleResponse>, (StatusCode, String)> {
     let out_dir = st.out_dir.read().await.clone();
+    let started = std::time::Instant::now();
     let total_body_len = body.len() as u64;
     let out_c = out_dir.clone();
     tokio::task::spawn_blocking(move || check_disk_limits(&out_c, total_body_len, total_body_len))
@@ -991,11 +1074,13 @@ async fn api_upload_bundle(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    let speed_mbps = (total_written as f64 / (1024.0 * 1024.0)) / secs;
     let _ = st.progress_tx.send(TransferProgress {
         direction: "browser-upload".into(),
         bytes_done: total_written,
         total_bytes: total_written,
-        speed_mbps: 0.0,
+        speed_mbps,
         current_file: format!("{file_count} bundled files"),
         finished: true,
         error: None,
@@ -1171,38 +1256,127 @@ async fn api_send_peer(
     if routes.is_empty() {
         return Err((StatusCode::BAD_GATEWAY, "No reachable IP for peer".to_string()));
     }
-    let src_for_manifest = src_path.clone();
-    let manifest = tokio::task::spawn_blocking(move || build_manifest(&[src_for_manifest]))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Manifest worker failed: {e}")))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let total_bytes = manifest.total_bytes;
     let fp = peer.fingerprint_bytes();
     let qport = peer.quic_port;
     let ptx = st.progress_tx.clone();
     let pin = req.pin;
     let skip_identical = req.skip_identical.unwrap_or(true);
+    let safe_udp = req.safe_udp.unwrap_or(false);
     let label = req.path;
 
     tokio::spawn(async move {
-        match connect_with_fallback(&routes, qport, fp, CongestionMode::Cubic).await {
-            Ok((chosen_ip, ep, conn)) => {
-                let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
-                let conns = if total_bytes >= 64 * 1024 * 1024 { 6 } else { 1 };
+        let _ = ptx.send(TransferProgress {
+            direction: "send".into(),
+            bytes_done: 0,
+            total_bytes: 0,
+            speed_mbps: 0.0,
+            current_file: format!("Indexing {label}..."),
+            finished: false,
+            error: None,
+        });
+
+        let src_for_manifest = src_path;
+        let manifest = match tokio::task::spawn_blocking(move || build_manifest(&[src_for_manifest])).await
+        {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => {
+                let _ = ptx.send(TransferProgress {
+                    direction: "send".into(),
+                    bytes_done: 0,
+                    total_bytes: 0,
+                    speed_mbps: 0.0,
+                    current_file: label,
+                    finished: true,
+                    error: Some(e.to_string()),
+                });
+                return;
+            }
+            Err(e) => {
+                let _ = ptx.send(TransferProgress {
+                    direction: "send".into(),
+                    bytes_done: 0,
+                    total_bytes: 0,
+                    speed_mbps: 0.0,
+                    current_file: label,
+                    finished: true,
+                    error: Some(format!("Manifest worker failed: {e}")),
+                });
+                return;
+            }
+        };
+
+        let total_bytes = manifest.total_bytes;
+        let requested_conns = if total_bytes >= 64 * 1024 * 1024 && !safe_udp {
+            6
+        } else {
+            1
+        };
+
+        let run_attempt = |attempt_routes: Vec<(Ipv4Addr, Option<Ipv4Addr>)>,
+                           attempt_safe: bool,
+                           attempt_conns: usize| {
+            let m_c = &manifest;
+            let p_c = &pin;
+            let ptx_c = ptx.clone();
+            async move {
+                let (chosen_ip, ep, conn) = connect_with_options_fallback(
+                    &attempt_routes,
+                    qport,
+                    fp,
+                    CongestionMode::Cubic,
+                    attempt_safe,
+                )
+                .await?;
+                let local_bind_ip = attempt_routes
+                    .iter()
+                    .find(|r| r.0 == chosen_ip)
+                    .and_then(|r| r.1);
                 let target = StripeTarget {
                     peer_ip: chosen_ip,
                     local_bind_ip,
                     primary_port: qport,
                     expected_fp: fp,
                     cc: CongestionMode::Cubic,
-                    conns,
+                    conns: attempt_conns,
                     skip_identical,
+                    safe_udp: attempt_safe,
                 };
-                if let Err(e) =
-                    send_batch_striped(&conn, Some(target), &manifest, &pin, 16, true, Some(ptx.clone()))
-                        .await
-                {
-                    eprintln!("Web QUIC send error: {e}");
+                let res = send_batch_striped(
+                    &conn,
+                    Some(target),
+                    m_c,
+                    p_c,
+                    16,
+                    true,
+                    Some(ptx_c),
+                )
+                .await;
+                ep.wait_idle().await;
+                res
+            }
+        };
+
+        let primary_res = run_attempt(routes.clone(), safe_udp, requested_conns).await;
+        if let Err(err) = primary_res {
+            if !safe_udp && err.is_transient_quic_drop() {
+                eprintln!(
+                    "Web QUIC primary drop ({err}); retrying in Safe UDP mode (no USO/GSO, 1 conn)..."
+                );
+                let _ = ptx.send(TransferProgress {
+                    direction: "send".into(),
+                    bytes_done: 0,
+                    total_bytes,
+                    speed_mbps: 0.0,
+                    current_file: "Retrying in Safe UDP mode (disabling USO/GSO)...".into(),
+                    finished: false,
+                    error: None,
+                });
+                let mut fallback_routes = routes;
+                if fallback_routes.len() > 1 {
+                    fallback_routes.rotate_left(1);
+                }
+                if let Err(retry_err) = run_attempt(fallback_routes, true, 1).await {
+                    eprintln!("Web QUIC safe-mode retry error: {retry_err}");
                     let _ = ptx.send(TransferProgress {
                         direction: "send".into(),
                         bytes_done: 0,
@@ -1210,13 +1384,11 @@ async fn api_send_peer(
                         speed_mbps: 0.0,
                         current_file: label,
                         finished: true,
-                        error: Some(e.to_string()),
+                        error: Some(retry_err.to_string()),
                     });
                 }
-                ep.wait_idle().await;
-            }
-            Err(e) => {
-                eprintln!("Web QUIC connect error: {e}");
+            } else {
+                eprintln!("Web QUIC send error: {err}");
                 let _ = ptx.send(TransferProgress {
                     direction: "send".into(),
                     bytes_done: 0,
@@ -1224,7 +1396,7 @@ async fn api_send_peer(
                     speed_mbps: 0.0,
                     current_file: label,
                     finished: true,
-                    error: Some(e.to_string()),
+                    error: Some(err.to_string()),
                 });
             }
         }
@@ -1276,6 +1448,7 @@ async fn api_bench_peer(
         cc: CongestionMode::Cubic,
         conns,
         skip_identical: false,
+        safe_udp: false,
     };
     let (bytes, elapsed) =
         send_benchmark_striped(&conn, Some(target), mb, 8, &req.pin, Some(st.progress_tx.clone()))
@@ -1499,6 +1672,7 @@ mod tests {
                 path: "x".into(),
                 pin: "123-456".into(),
                 skip_identical: None,
+                safe_udp: None,
             }),
         )
         .await;
@@ -1532,6 +1706,8 @@ mod tests {
             Json(PreflightUploadRequest {
                 total_bytes: 1024,
                 max_single_file: 1024,
+                files: Vec::new(),
+                skip_identical: false,
             }),
         )
         .await;
@@ -1542,6 +1718,8 @@ mod tests {
             Json(PreflightUploadRequest {
                 total_bytes: u64::MAX / 2,
                 max_single_file: 1024,
+                files: Vec::new(),
+                skip_identical: false,
             }),
         )
         .await;
@@ -1702,6 +1880,7 @@ mod tests {
                 path: base.join("does_not_exist").to_string_lossy().to_string(),
                 pin: "123-456".into(),
                 skip_identical: Some(true),
+                safe_udp: None,
             }),
         )
         .await;
@@ -1753,6 +1932,96 @@ mod tests {
         assert!(!resp2_str.contains("access-control-allow-private-network"));
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn http_preflight_skip_identical_and_mtime_preservation() {
+        let base = std::env::temp_dir().join("lanbeam_v052_http_resume_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("out");
+        std::fs::create_dir_all(dir.join("game")).unwrap();
+        let existing_file = dir.join("game/data.rpf");
+        std::fs::write(&existing_file, vec![0x5Au8; 4096]).unwrap();
+        let mtime_secs = 1_700_000_123i64;
+        std::fs::File::options()
+            .write(true)
+            .open(&existing_file)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs as u64),
+            )
+            .unwrap();
+
+        let (ptx, _) = broadcast::channel(8);
+        let state = WebState {
+            out_dir: Arc::new(RwLock::new(dir.clone())),
+            persist_out_dir: false,
+            web_port: 8080,
+            quic_port: 53319,
+            pin: "123-456".into(),
+            registry: PeerRegistry::new(),
+            progress_tx: ptx,
+            snippets: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        let pre = api_preflight_upload(
+            State(state.clone()),
+            Json(PreflightUploadRequest {
+                total_bytes: 5120,
+                max_single_file: 4096,
+                skip_identical: true,
+                files: vec![
+                    PreflightFileEntry {
+                        rel_path: "game/data.rpf".into(),
+                        size: 4096,
+                        mtime_secs,
+                    },
+                    PreflightFileEntry {
+                        rel_path: "game/new.bin".into(),
+                        size: 1024,
+                        mtime_secs,
+                    },
+                ],
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(pre.skip_paths, vec!["game/data.rpf".to_string()]);
+
+        let mut req = Request::builder()
+            .method("PUT")
+            .uri("/api/upload-raw")
+            .header("x-rel-path", "game/new.bin")
+            .header("x-mtime-secs", mtime_secs.to_string())
+            .header("content-length", "4")
+            .body(Body::from("test"))
+            .unwrap();
+        *req.method_mut() = Method::PUT;
+        let st = api_upload_raw(State(state), HeaderMap::from_iter([
+            (
+                header::HeaderName::from_static("x-rel-path"),
+                HeaderValue::from_static("game/new.bin"),
+            ),
+            (
+                header::HeaderName::from_static("x-mtime-secs"),
+                HeaderValue::from_str(&mtime_secs.to_string()).unwrap(),
+            ),
+            (header::CONTENT_LENGTH, HeaderValue::from_static("4")),
+        ]), req)
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+        let new_meta = std::fs::metadata(dir.join("game/new.bin")).unwrap();
+        let saved_secs = new_meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(saved_secs.abs_diff(mtime_secs as u64) <= 1);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

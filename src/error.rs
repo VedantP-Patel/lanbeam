@@ -58,11 +58,22 @@ pub enum LanBeamError {
     #[error("Peer unreachable: {0}")]
     PeerUnreachable(String),
 
+    #[error("QUIC transport dropped ({0})")]
+    TransientTransport(String),
+
     #[error("Protocol error: {0}")]
     Protocol(String),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl LanBeamError {
+    /// Returns `true` when the failure looks like a recoverable QUIC/UDP path or offload drop
+    /// rather than an explicit peer rejection (wrong PIN, insufficient space, FAT32 limit).
+    pub fn is_transient_quic_drop(&self) -> bool {
+        matches!(self, Self::TransientTransport(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, LanBeamError>;

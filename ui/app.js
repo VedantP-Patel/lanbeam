@@ -28,9 +28,11 @@ const hostPeerSelect = document.getElementById('hostPeerSelect');
 const hostSendPath = document.getElementById('hostSendPath');
 const hostSendPin = document.getElementById('hostSendPin');
 const hostSkipIdentical = document.getElementById('hostSkipIdentical');
+const hostSafeUdp = document.getElementById('hostSafeUdp');
 const hostStartQuicBtn = document.getElementById('hostStartQuicBtn');
 const hostSendErr = document.getElementById('hostSendErr');
 const httpDropTitle = document.getElementById('httpDropTitle');
+const httpSkipIdentical = document.getElementById('httpSkipIdentical');
 const uploadTargetRow = document.getElementById('uploadTargetRow');
 const uploadTargetSelect = document.getElementById('uploadTargetSelect');
 const localLargeWarn = document.getElementById('localLargeWarn');
@@ -136,10 +138,22 @@ async function uploadFileList(items) {
   progressFill.style.width = '0%';
 
   try {
+    const filesMeta = items.length <= 25000
+      ? items.map(it => ({
+          rel_path: it.relPath,
+          size: it.file.size,
+          mtime_secs: Math.floor((it.file.lastModified || 0) / 1000)
+        }))
+      : [];
     const preflightOpts = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ total_bytes: totalBytes, max_single_file: maxSingleFile })
+      body: JSON.stringify({
+        total_bytes: totalBytes,
+        max_single_file: maxSingleFile,
+        files: filesMeta,
+        skip_identical: Boolean(httpSkipIdentical && httpSkipIdentical.checked)
+      })
     };
     if (targetBase) preflightOpts.targetAddressSpace = 'local';
     const preflight = await fetch(`${targetBase}/api/preflight-upload`, preflightOpts);
@@ -152,11 +166,25 @@ async function uploadFileList(items) {
       return;
     }
 
-    const totalDenom = totalBytes || 1;
+    const preJson = await preflight.json().catch(() => ({}));
+    const skipSet = new Set(preJson.skip_paths || []);
+    const remainingItems = skipSet.size ? items.filter(it => !skipSet.has(it.relPath)) : items;
+    const skippedCount = items.length - remainingItems.length;
+    if (!remainingItems.length) {
+      cancelUploadBtn.classList.add('hidden');
+      progressFill.style.width = '100%';
+      progressSpeed.textContent = '';
+      progressBytes.textContent = `${items.length} / ${items.length} identical`;
+      progressLabel.textContent = `All ${items.length} file(s) already exist identically on ${targetLabel} (skipped).`;
+      return;
+    }
+
+    const remainingBytes = remainingItems.reduce((a, b) => a + b.file.size, 0);
+    const totalDenom = remainingBytes || 1;
     const smallItems = [];
     const largeItems = [];
     const enc = new TextEncoder();
-    for (const it of items) {
+    for (const it of remainingItems) {
       const pathBytes = enc.encode(it.relPath);
       if (it.file.size < 256 * 1024 && pathBytes.length <= 65535) {
         smallItems.push({ ...it, pathBytes });
@@ -186,7 +214,7 @@ async function uploadFileList(items) {
 
     const perTaskLoaded = new Array(tasks.length).fill(0);
     const started = performance.now();
-    let completedCount = 0;
+    let completedCount = skippedCount;
     let nextIdx = 0;
 
     const updateBar = label => {
@@ -195,10 +223,11 @@ async function uploadFileList(items) {
       const sec = Math.max(0.01, (performance.now() - started) / 1000);
       const mbps = (current / (1024 * 1024)) / sec;
       const gbps = (current * 8 / 1e9) / sec;
-      const etaSec = mbps > 0.01 ? Math.max(0, Math.round((totalBytes - current) / (current / sec))) : 0;
+      const etaSec = mbps > 0.01 ? Math.max(0, Math.round((remainingBytes - current) / (current / sec))) : 0;
       progressFill.style.width = `${pct.toFixed(1)}%`;
-      progressSpeed.textContent = `${mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps) • ETA ${formatEta(etaSec)}`;
-      progressBytes.textContent = `${formatBytes(current)} / ${formatBytes(totalBytes)} (${completedCount}/${items.length})`;
+      progressSpeed.textContent = mbps > 0.05 ? `${mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps) • ETA ${formatEta(etaSec)}` : '';
+      const skipNote = skippedCount > 0 ? `, ${skippedCount} skipped` : '';
+      progressBytes.textContent = `${formatBytes(current)} / ${formatBytes(remainingBytes)} (${completedCount}/${items.length}${skipNote})`;
       if (label) progressLabel.textContent = label;
     };
 
@@ -215,14 +244,15 @@ async function uploadFileList(items) {
           await uploadBlob(`${targetBase}/api/upload-bundle`, null, blob, loaded => {
             perTaskLoaded[idx] = Math.min(task.bytes, Math.round((loaded / payloadSize) * task.bytes));
             updateBar();
-          });
+          }, 0);
         } else {
           const { file, relPath } = task.item;
           updateBar(`Uploading ${relPath} to ${targetLabel}...`);
+          const mtimeSecs = Math.floor((file.lastModified || 0) / 1000);
           await uploadBlob(`${targetBase}/api/upload-raw`, relPath, file, loaded => {
             perTaskLoaded[idx] = Math.min(file.size, loaded);
             updateBar();
-          });
+          }, mtimeSecs);
         }
         perTaskLoaded[idx] = task.bytes;
         completedCount += task.filesCount;
@@ -232,7 +262,8 @@ async function uploadFileList(items) {
 
     cancelUploadBtn.classList.add('hidden');
     if (!uploadCancelled) {
-      progressLabel.textContent = `Uploaded ${items.length} item(s) to ${targetLabel}`;
+      const skipNote = skippedCount > 0 ? ` (${skippedCount} identical skipped)` : '';
+      progressLabel.textContent = `Uploaded ${remainingItems.length} item(s) to ${targetLabel}${skipNote}`;
       progressFill.style.width = '100%';
       if (!targetBase) {
         loadFiles();
@@ -260,12 +291,13 @@ function buildBundleBlob(batch) {
   return new Blob(parts);
 }
 
-function uploadBlob(url, relPath, body, onProgress) {
+function uploadBlob(url, relPath, body, onProgress, mtimeSecs) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     activeUploadXhrs.add(xhr);
     xhr.open('PUT', url);
     if (relPath !== null) xhr.setRequestHeader('X-Rel-Path', encodeURIComponent(relPath));
+    if (mtimeSecs && mtimeSecs > 0) xhr.setRequestHeader('X-Mtime-Secs', String(mtimeSecs));
     xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(e.loaded); };
     xhr.onload = () => {
       activeUploadXhrs.delete(xhr);
@@ -535,6 +567,7 @@ async function startHeroQuicTransfer() {
   const pathStr = hostSendPath.value.trim();
   const pin = hostSendPin.value.trim();
   const skipIdentical = Boolean(hostSkipIdentical.checked);
+  const safeUdp = Boolean(hostSafeUdp && hostSafeUdp.checked);
   if (!peerId) {
     hostSendErr.textContent = 'Waiting for another LANBeam peer to appear on LAN or Direct Ethernet.';
     hostSendErr.classList.remove('hidden');
@@ -560,7 +593,13 @@ async function startHeroQuicTransfer() {
   const res = await fetch('/api/send-peer', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ peer_id: peerId, path: pathStr, pin, skip_identical: skipIdentical })
+    body: JSON.stringify({
+      peer_id: peerId,
+      path: pathStr,
+      pin,
+      skip_identical: skipIdentical,
+      safe_udp: safeUdp
+    })
   });
   if (!res.ok) {
     const msg = await res.text();
@@ -650,11 +689,22 @@ function connectWs() {
       const p = JSON.parse(ev.data);
       progressBox.classList.remove('hidden');
       if (p.error) {
+        cancelUploadBtn.classList.add('hidden');
         progressFill.style.background = '#ef4444';
+        progressFill.style.width = '100%';
         progressLabel.textContent = `Error: ${p.error}`;
+        progressSpeed.textContent = '';
+        progressBytes.textContent = p.current_file ? `Context: ${p.current_file}` : '';
         return;
       }
       progressFill.style.background = '';
+      if (!p.finished && (!p.total_bytes || p.total_bytes === 0)) {
+        progressFill.style.width = '4%';
+        progressSpeed.textContent = '';
+        progressBytes.textContent = '';
+        progressLabel.textContent = p.current_file || 'Preparing...';
+        return;
+      }
       const pct = p.total_bytes ? Math.min(100, (p.bytes_done / p.total_bytes) * 100) : 0;
       const gbps = (p.speed_mbps * 8) / 1000;
       const bytesPerSec = p.speed_mbps * 1024 * 1024;
@@ -662,7 +712,7 @@ function connectWs() {
         ? ` • ETA ${formatEta(Math.round((p.total_bytes - p.bytes_done) / bytesPerSec))}`
         : '';
       progressFill.style.width = `${pct.toFixed(1)}%`;
-      progressSpeed.textContent = `${p.speed_mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps)${etaText}`;
+      progressSpeed.textContent = p.speed_mbps > 0.05 ? `${p.speed_mbps.toFixed(1)} MB/s (${gbps.toFixed(2)} Gbps)${etaText}` : '';
       progressBytes.textContent = `${formatBytes(p.bytes_done)} / ${formatBytes(p.total_bytes)}`;
       progressLabel.textContent = p.finished
         ? (p.direction === 'bench' ? 'Benchmark complete!' : 'Transfer Complete!')

@@ -27,8 +27,9 @@ use crate::transfer::{
     receive_connection_with_sessions, send_batch_striped, send_benchmark_striped,
 };
 use crate::transport::{
-    ALPN_BENCH, ALPN_BENCH_V2, CongestionMode, connect_with_alpn_fallback, connect_with_fallback,
-    infer_local_bind_ip, negotiated_v2, negotiated_v3, negotiated_v4, negotiated_v5, start_quic_servers,
+    ALPN_BENCH, ALPN_BENCH_V2, CongestionMode, connect_with_alpn_and_options_fallback,
+    connect_with_options_fallback, infer_local_bind_ip, negotiated_v2, negotiated_v3,
+    negotiated_v4, negotiated_v5, start_quic_servers,
 };
 use crate::web::{WebState, bind_web_listener, build_router};
 use crate::win_sys::load_saved_out_dir;
@@ -50,8 +51,19 @@ async fn main() -> anyhow::Result<()> {
             )
         {
             let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
-            return run_send(paths, None, 53319, None, 16, false, CongestionMode::Cubic, None, false)
-                .await;
+            return run_send(
+                paths,
+                None,
+                53319,
+                None,
+                16,
+                false,
+                CongestionMode::Cubic,
+                None,
+                false,
+                false,
+            )
+            .await;
         }
     }
 
@@ -67,7 +79,8 @@ async fn main() -> anyhow::Result<()> {
             cc,
             conns,
             skip_identical,
-        }) => run_send(paths, to, port, pin, streams, no_compress, cc, conns, skip_identical).await,
+            no_gso,
+        }) => run_send(paths, to, port, pin, streams, no_compress, cc, conns, skip_identical, no_gso).await,
         Some(Commands::Receive {
             out,
             port,
@@ -92,7 +105,8 @@ async fn main() -> anyhow::Result<()> {
             streams,
             cc,
             conns,
-        }) => run_bench(to, port, mb, pin, streams, cc, conns).await,
+            no_gso,
+        }) => run_bench(to, port, mb, pin, streams, cc, conns, no_gso).await,
         None => {
             // Double-click single-instance guard: if primary LANBeam Web UI is already serving on
             // 127.0.0.1:8080, focus/open a browser tab to it and exit instead of spawning duplicate ports.
@@ -141,6 +155,7 @@ async fn run_send(
     cc: CongestionMode,
     conns: Option<usize>,
     skip_identical: bool,
+    no_gso: bool,
 ) -> anyhow::Result<()> {
     let manifest = build_manifest(&paths)?;
     let total_files = manifest.large_files.len() + manifest.small_files.len();
@@ -217,8 +232,87 @@ async fn run_send(
         }
     };
 
+    let effective_conns = conns
+        .unwrap_or(if manifest.total_bytes >= 64 * 1024 * 1024 { 6 } else { 1 })
+        .clamp(1, 8);
+
     println!("Connecting to {}:{} via QUIC...", routes[0].0, target_port);
-    let (chosen_ip, ep, conn) = connect_with_fallback(&routes, target_port, expected_fp, cc).await?;
+    let first_attempt = execute_cli_send_attempt(
+        &routes,
+        target_port,
+        expected_fp,
+        cc,
+        effective_conns,
+        no_gso,
+        skip_identical,
+        &manifest,
+        &pin_str,
+        streams,
+        !no_compress,
+    )
+    .await;
+
+    let (chosen_ip, proto_label, secs) = match first_attempt {
+        Ok(ok) => ok,
+        Err(err) => {
+            if !no_gso && err.is_transient_quic_drop() {
+                eprintln!(
+                    "Primary QUIC attempt dropped ({err}); retrying in Safe UDP mode (no GSO/USO, 1200 MTU, 1 conn)..."
+                );
+                let mut rotated_routes = routes.clone();
+                if rotated_routes.len() > 1 {
+                    rotated_routes.rotate_left(1);
+                }
+                execute_cli_send_attempt(
+                    &rotated_routes,
+                    target_port,
+                    expected_fp,
+                    cc,
+                    1,
+                    true,
+                    skip_identical,
+                    &manifest,
+                    &pin_str,
+                    streams,
+                    !no_compress,
+                )
+                .await?
+            } else {
+                return Err(err.into());
+            }
+        }
+    };
+
+    let mbps = (manifest.total_bytes as f64 / (1024.0 * 1024.0)) / secs;
+    let gbps = (manifest.total_bytes as f64 * 8.0 / 1_000_000_000.0) / secs;
+    println!(
+        "Summary: {:.2} MB in {:.3}s | {:.1} MB/s ({:.2} Gbps) via {} ({})",
+        manifest.total_bytes as f64 / (1024.0 * 1024.0),
+        secs,
+        mbps,
+        gbps,
+        chosen_ip,
+        proto_label
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_cli_send_attempt(
+    routes: &[(Ipv4Addr, Option<Ipv4Addr>)],
+    target_port: u16,
+    expected_fp: Option<[u8; 32]>,
+    cc: CongestionMode,
+    effective_conns: usize,
+    safe_udp: bool,
+    skip_identical: bool,
+    manifest: &crate::manifest::TransferManifest,
+    pin_str: &str,
+    streams: usize,
+    compress: bool,
+) -> crate::error::Result<(Ipv4Addr, String, f64)> {
+    let (chosen_ip, ep, conn) =
+        connect_with_options_fallback(routes, target_port, expected_fp, cc, safe_udp).await?;
     if chosen_ip != routes[0].0 {
         println!("Connected via fallback route {chosen_ip}:{target_port}");
     }
@@ -243,9 +337,6 @@ async fn run_send(
     });
 
     let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
-    let effective_conns = conns
-        .unwrap_or(if manifest.total_bytes >= 64 * 1024 * 1024 { 6 } else { 1 })
-        .clamp(1, 8);
     let transfer_start = Instant::now();
     let proto_label = if negotiated_v5(&conn) {
         if effective_conns > 1 {
@@ -270,7 +361,7 @@ async fn run_send(
     } else {
         "lanbeam/1".to_string()
     };
-    send_batch_striped(
+    let res = send_batch_striped(
         &conn,
         Some(StripeTarget {
             peer_ip: chosen_ip,
@@ -280,32 +371,31 @@ async fn run_send(
             cc,
             conns: effective_conns,
             skip_identical,
+            safe_udp,
         }),
-        &manifest,
-        &pin_str,
+        manifest,
+        pin_str,
         streams,
-        !no_compress,
+        compress,
         Some(ptx),
     )
-    .await?;
+    .await;
     ep.wait_idle().await;
     let _ = prog_task.await;
-    let secs = transfer_start.elapsed().as_secs_f64().max(0.001);
-    let mbps = (manifest.total_bytes as f64 / (1024.0 * 1024.0)) / secs;
-    let gbps = (manifest.total_bytes as f64 * 8.0 / 1_000_000_000.0) / secs;
+    res?;
     pb.finish_with_message("Transfer complete!");
-    println!(
-        "Summary: {:.2} MB in {:.3}s | {:.1} MB/s ({:.2} Gbps) via {} ({})",
-        manifest.total_bytes as f64 / (1024.0 * 1024.0),
-        secs,
-        mbps,
-        gbps,
+    Ok((
         chosen_ip,
-        proto_label
-    );
-    Ok(())
+        if safe_udp {
+            format!("{proto_label}, Safe UDP")
+        } else {
+            proto_label
+        },
+        transfer_start.elapsed().as_secs_f64().max(0.001),
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_bench(
     to: Option<String>,
     port: u16,
@@ -314,6 +404,7 @@ async fn run_bench(
     streams: usize,
     cc: CongestionMode,
     conns: usize,
+    no_gso: bool,
 ) -> anyhow::Result<()> {
     let identity = NodeIdentity::generate()?;
     let peer_id = identity.fingerprint_hex()[..12].to_string();
@@ -364,12 +455,13 @@ async fn run_bench(
         target_port,
         conns.clamp(1, 8)
     );
-    let (chosen_ip, ep, conn) = connect_with_alpn_fallback(
+    let (chosen_ip, ep, conn) = connect_with_alpn_and_options_fallback(
         &routes,
         target_port,
         expected_fp,
         cc,
         vec![ALPN_BENCH_V2.to_vec(), ALPN_BENCH.to_vec()],
+        no_gso,
     )
     .await?;
     let local_bind_ip = routes.iter().find(|r| r.0 == chosen_ip).and_then(|r| r.1);
@@ -403,6 +495,7 @@ async fn run_bench(
             cc,
             conns: conns.clamp(1, 8),
             skip_identical: false,
+            safe_udp: no_gso,
         }),
         mb,
         streams,

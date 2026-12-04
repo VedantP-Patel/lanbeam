@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use quinn::congestion::{BbrConfig, CubicConfig};
 use quinn::{
-    AckFrequencyConfig, ClientConfig, Connection, Endpoint, MtuDiscoveryConfig, ServerConfig,
-    TransportConfig, VarInt,
+    AckFrequencyConfig, ClientConfig, Connection, ConnectionError, Endpoint, MtuDiscoveryConfig,
+    ServerConfig, TransportConfig, VarInt,
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::sync::mpsc;
@@ -78,8 +78,58 @@ pub fn negotiated_bench(conn: &Connection) -> bool {
         .is_some_and(|p| p == ALPN_BENCH || p == ALPN_BENCH_V2)
 }
 
+/// Maps a `quinn::ConnectionError` (often hidden behind `"connection lost"`) into a detailed
+/// `LanBeamError`, distinguishing wrong-PIN (`401`) rejections from transient UDP/offload drops.
+pub fn map_quinn_connection_error(stage: &str, err: &ConnectionError) -> LanBeamError {
+    match err {
+        ConnectionError::ApplicationClosed(ac) if ac.error_code == VarInt::from_u32(401) => {
+            LanBeamError::AuthFailed
+        }
+        ConnectionError::ApplicationClosed(ac) if ac.error_code == VarInt::from_u32(507) => {
+            let reason = String::from_utf8_lossy(&ac.reason);
+            LanBeamError::Protocol(format!("Receiver rejected: {reason}"))
+        }
+        ConnectionError::ApplicationClosed(ac) => {
+            let reason = String::from_utf8_lossy(&ac.reason);
+            if reason.is_empty() {
+                LanBeamError::TransientTransport(format!(
+                    "{stage}: peer closed QUIC connection (code {})",
+                    ac.error_code
+                ))
+            } else {
+                LanBeamError::TransientTransport(format!(
+                    "{stage}: peer closed QUIC connection (code {}): {reason}",
+                    ac.error_code
+                ))
+            }
+        }
+        ConnectionError::ConnectionClosed(cc) => {
+            let reason = String::from_utf8_lossy(&cc.reason);
+            LanBeamError::TransientTransport(format!(
+                "{stage}: QUIC transport closed ({}): {reason}",
+                cc.error_code
+            ))
+        }
+        ConnectionError::TimedOut => LanBeamError::TransientTransport(format!(
+            "{stage}: QUIC timed out (UDP packets dropped by firewall, Wi-Fi/Ethernet filter, or NIC USO offload)"
+        )),
+        ConnectionError::Reset => {
+            LanBeamError::TransientTransport(format!("{stage}: peer reset QUIC connection"))
+        }
+        ConnectionError::LocallyClosed => {
+            LanBeamError::TransientTransport(format!("{stage}: local QUIC connection closed"))
+        }
+        ConnectionError::TransportError(te) => {
+            LanBeamError::TransientTransport(format!("{stage}: QUIC transport error: {te}"))
+        }
+        other => LanBeamError::Protocol(format!("{stage}: {other}")),
+    }
+}
+
 /// Builds a high-throughput `TransportConfig` tuned for 1Gbps–10Gbps LANs.
-pub fn build_tuned_transport(cc: CongestionMode) -> Arc<TransportConfig> {
+/// When `safe_udp` is `true`, disables UDP Segmentation Offload (USO/GSO) and PMTU probing
+/// and keeps RFC-safe `initial_mtu(1200)` for buggy Windows NIC/filter drivers.
+pub fn build_tuned_transport_with(cc: CongestionMode, safe_udp: bool) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(128));
     cfg.max_concurrent_uni_streams(VarInt::from_u32(128));
@@ -87,14 +137,18 @@ pub fn build_tuned_transport(cc: CongestionMode) -> Arc<TransportConfig> {
     cfg.receive_window(VarInt::from_u32(128 * 1024 * 1024));
     cfg.send_window(128 * 1024 * 1024);
     cfg.send_fairness(false);
-    cfg.initial_mtu(1452);
+    cfg.initial_mtu(1200);
     cfg.initial_rtt(Duration::from_millis(2));
     cfg.packet_threshold(6);
-    cfg.enable_segmentation_offload(true);
+    cfg.enable_segmentation_offload(!safe_udp);
 
-    let mut mtu_cfg = MtuDiscoveryConfig::default();
-    mtu_cfg.upper_bound(8942);
-    cfg.mtu_discovery_config(Some(mtu_cfg));
+    if safe_udp {
+        cfg.mtu_discovery_config(None);
+    } else {
+        let mut mtu_cfg = MtuDiscoveryConfig::default();
+        mtu_cfg.upper_bound(1472);
+        cfg.mtu_discovery_config(Some(mtu_cfg));
+    }
 
     let mut ack_cfg = AckFrequencyConfig::default();
     ack_cfg.ack_eliciting_threshold(VarInt::from_u32(16));
@@ -117,6 +171,10 @@ pub fn build_tuned_transport(cc: CongestionMode) -> Arc<TransportConfig> {
         }
     }
     Arc::new(cfg)
+}
+
+pub fn build_tuned_transport(cc: CongestionMode) -> Arc<TransportConfig> {
+    build_tuned_transport_with(cc, false)
 }
 
 /// Creates a UDP socket with up to 16 MiB send/receive buffers to prevent burst drops at 1Gbps–10Gbps.
@@ -182,6 +240,7 @@ fn build_client_config(
     expected_fp: Option<[u8; 32]>,
     cc: CongestionMode,
     alpns: Vec<Vec<u8>>,
+    safe_udp: bool,
 ) -> Result<ClientConfig> {
     let verifier = Arc::new(FingerprintVerifier::new(expected_fp));
     let mut tls_cfg = rustls::ClientConfig::builder_with_provider(lanbeam_crypto_provider())
@@ -195,7 +254,7 @@ fn build_client_config(
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
         .map_err(|e| LanBeamError::Protocol(format!("quic client crypto: {e}")))?;
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
-    client_cfg.transport_config(build_tuned_transport(cc));
+    client_cfg.transport_config(build_tuned_transport_with(cc, safe_udp));
     Ok(client_cfg)
 }
 
@@ -417,13 +476,26 @@ pub async fn connect_to_peer_with_alpn(
     cc: CongestionMode,
     alpns: Vec<Vec<u8>>,
 ) -> Result<(Endpoint, Connection)> {
+    connect_to_peer_with_options(peer_ip, quic_port, local_bind_ip, expected_fp, cc, alpns, false)
+        .await
+}
+
+pub async fn connect_to_peer_with_options(
+    peer_ip: Ipv4Addr,
+    quic_port: u16,
+    local_bind_ip: Option<Ipv4Addr>,
+    expected_fp: Option<[u8; 32]>,
+    cc: CongestionMode,
+    alpns: Vec<Vec<u8>>,
+    safe_udp: bool,
+) -> Result<(Endpoint, Connection)> {
     let bind_ip = local_bind_ip
         .or_else(|| infer_local_bind_ip(peer_ip))
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
     let sock = create_tuned_udp_socket(SocketAddr::V4(SocketAddrV4::new(bind_ip, 0)))?;
     let runtime = quinn::default_runtime().ok_or_else(|| LanBeamError::Protocol("no async runtime".into()))?;
     let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime)?;
-    endpoint.set_default_client_config(build_client_config(expected_fp, cc, alpns)?);
+    endpoint.set_default_client_config(build_client_config(expected_fp, cc, alpns, safe_udp)?);
 
     let target = SocketAddr::V4(SocketAddrV4::new(peer_ip, quic_port));
     let conn = endpoint
@@ -435,15 +507,14 @@ pub async fn connect_to_peer_with_alpn(
     Ok((endpoint, conn))
 }
 
-/// Attempts candidate routes in priority order, falling back cleanly if a route (e.g. firewalled `169.254.x.x`)
-/// times out or refuses connection.
-pub async fn connect_with_fallback(
+pub async fn connect_with_options_fallback(
     routes: &[(Ipv4Addr, Option<Ipv4Addr>)],
     quic_port: u16,
     expected_fp: Option<[u8; 32]>,
     cc: CongestionMode,
+    safe_udp: bool,
 ) -> Result<(Ipv4Addr, Endpoint, Connection)> {
-    connect_with_alpn_fallback(
+    connect_with_alpn_and_options_fallback(
         routes,
         quic_port,
         expected_fp,
@@ -455,6 +526,7 @@ pub async fn connect_with_fallback(
             ALPN_V2.to_vec(),
             ALPN_V1.to_vec(),
         ],
+        safe_udp,
     )
     .await
 }
@@ -466,19 +538,31 @@ pub async fn connect_with_alpn_fallback(
     cc: CongestionMode,
     alpns: Vec<Vec<u8>>,
 ) -> Result<(Ipv4Addr, Endpoint, Connection)> {
+    connect_with_alpn_and_options_fallback(routes, quic_port, expected_fp, cc, alpns, false).await
+}
+
+pub async fn connect_with_alpn_and_options_fallback(
+    routes: &[(Ipv4Addr, Option<Ipv4Addr>)],
+    quic_port: u16,
+    expected_fp: Option<[u8; 32]>,
+    cc: CongestionMode,
+    alpns: Vec<Vec<u8>>,
+    safe_udp: bool,
+) -> Result<(Ipv4Addr, Endpoint, Connection)> {
     if routes.is_empty() {
         return Err(LanBeamError::PeerUnreachable("No candidate routes available".into()));
     }
     let mut last_err = None;
     let use_timeout = routes.len() > 1;
     for &(peer_ip, local_bind) in routes {
-        let fut = connect_to_peer_with_alpn(
+        let fut = connect_to_peer_with_options(
             peer_ip,
             quic_port,
             local_bind,
             expected_fp,
             cc,
             alpns.clone(),
+            safe_udp,
         );
         let attempt = if use_timeout {
             match tokio::time::timeout(Duration::from_millis(3500), fut).await {
@@ -499,4 +583,30 @@ pub async fn connect_with_alpn_fallback(
         }
     }
     Err(last_err.unwrap_or_else(|| LanBeamError::PeerUnreachable("All routes failed".into())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quinn::ApplicationClose;
+
+    #[test]
+    fn format_quinn_connection_error_formats_inner_variants() {
+        let pin_err = map_quinn_connection_error(
+            "PAKE",
+            &ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt::from_u32(401),
+                reason: bytes::Bytes::from_static(b"Invalid Pairing PIN"),
+            }),
+        );
+        assert!(matches!(pin_err, LanBeamError::AuthFailed));
+
+        let timeout_err = map_quinn_connection_error("manifest", &ConnectionError::TimedOut);
+        assert!(timeout_err.is_transient_quic_drop());
+        assert!(timeout_err.to_string().contains("QUIC timed out"));
+
+        let reset_err = map_quinn_connection_error("data", &ConnectionError::Reset);
+        assert!(reset_err.is_transient_quic_drop());
+        assert!(reset_err.to_string().contains("reset"));
+    }
 }

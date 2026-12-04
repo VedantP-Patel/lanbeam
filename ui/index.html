@@ -43,6 +43,10 @@
             <input id="hostSkipIdentical" type="checkbox" checked />
             <span>Skip identical already-transferred files (resume without duplicates)</span>
           </label>
+          <label class="checkbox-row">
+            <input id="hostSafeUdp" type="checkbox" />
+            <span>Safe UDP mode (disable GSO/USO offload if a NIC/driver drops QUIC)</span>
+          </label>
         </div>
         <div>
           <div class="modal-field">
@@ -96,6 +100,10 @@
           <input id="fileInput" type="file" multiple hidden />
           <input id="folderInput" type="file" webkitdirectory multiple hidden />
         </div>
+        <label class="checkbox-row">
+          <input id="httpSkipIdentical" type="checkbox" checked />
+          <span>Skip identical already-uploaded files (resume without duplicates)</span>
+        </label>
       </div>
 
       <div class="card">
